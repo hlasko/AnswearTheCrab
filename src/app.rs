@@ -3141,6 +3141,7 @@ fn IntentBreakdown(
                 </span>
             </div>
 
+            <div class="phrase-table-scroll" role="region" tabindex="0" aria-label="Phrases and trends data">
             <table class="intent-table">
                 <thead>
                     <tr>
@@ -3252,6 +3253,7 @@ fn IntentBreakdown(
                     }}
                 </tbody>
             </table>
+            </div>
 
             {move || {
                 let n = matched_more();

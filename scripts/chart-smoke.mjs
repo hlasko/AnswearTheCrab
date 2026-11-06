@@ -38,19 +38,29 @@ const sql = text => execFileSync('psql', [db, '-X', '-v', 'ON_ERROR_STOP=1', '-c
 const done = '44444444-4444-4444-8444-444444444444';
 const pending = '55555555-5555-4555-8555-555555555555';
 const empty = '66666666-6666-4666-8666-666666666666';
+const categories = '77777777-7777-4777-8777-777777777777';
 sql(`
   insert into searches(id, keyword, language, country, source, status, suggestion_count) values
   ('${done}', 'Chart test coffee', 'en', 'us', 'google', 'done', 144),
   ('${pending}', 'Chart test polling', 'en', 'us', 'google', 'pending', 0),
-  ('${empty}', 'Chart test empty', 'en', 'us', 'google', 'done', 0)
+  ('${empty}', 'Chart test empty', 'en', 'us', 'google', 'done', 0),
+  ('${categories}', 'Chart test Polish tables', 'pl', 'pl', 'google', 'done', 7)
   on conflict(id) do update set status=excluded.status;
-  delete from suggestions where search_id in ('${done}', '${pending}', '${empty}');
+  delete from suggestions where search_id in ('${done}', '${pending}', '${empty}', '${categories}');
   insert into suggestions(search_id,text,category,modifier,search_volume,cpc)
   select '${done}', 'coffee question ' || g || ' phrase ' || n, 'questions', 'group ' || g, n*100, 1.25
   from generate_series(1,12) g cross join generate_series(1,12) n
   on conflict do nothing;
   update suggestions set cpc=0, bing_volume=0, competition=0
     where search_id='${done}' and text='coffee question 1 phrase 12';
+  insert into suggestions(search_id,text,category,modifier) values
+    ('${categories}', 'czy kawa jest zdrowa', 'questions', 'czy'),
+    ('${categories}', 'co daje kawa', 'questions', 'co'),
+    ('${categories}', 'jak parzyć kawę <b>bez cukru</b>', 'questions', 'jak'),
+    ('${categories}', 'kawa dla początkujących', 'prepositions', 'dla'),
+    ('${categories}', 'kawa czy herbata', 'comparisons', 'czy'),
+    ('${categories}', 'kawa aromatyczna', 'alphabetical', 'a'),
+    ('${categories}', 'kawa ' || repeat('bardzo długa fraza ', 20), 'related', 'related');
 `);
 const engine = process.env.ATP_CHART_BROWSER === 'webkit' ? webkit : chromium;
 const browser = await engine.launch({ headless: true });
@@ -302,6 +312,44 @@ const ready = async () => {
   assert.equal(await page.locator('.chart-loading .spinner').first().evaluate(e => getComputedStyle(e).animationName), 'none');
   const output = process.env.JCODE_SCRATCH_DIR;
   if (output) { await mkdir(output, { recursive: true }); await page.locator('.wheel').first().screenshot({ path: `${output}/chart-loading-fixed-mobile.png` }); }
+  await page.goto(`${base}/search/${categories}`, { waitUntil: 'networkidle' });
+  await ready();
+  assert.equal(await page.locator('.wheel-table').count(), 5);
+  assert.equal(new Set(await page.locator('.wheel-table').evaluateAll(tables => tables.map(t => t.id))).size, 5);
+  for (const categoryTable of await page.locator('.wheel-table').all()) {
+    assert.deepEqual(await categoryTable.locator('thead th').allTextContents(), ['Select', 'Group', 'Keyword phrase']);
+    assert.equal(await categoryTable.locator('thead th[scope="col"]').count(), 3);
+  }
+  assert.deepEqual((await page.locator('#cat-questions .group-cell').allTextContents()).sort(), ['co', 'czy', 'jak']);
+  assert.equal(await page.locator('.wheel-table .phrase-cell b').count(), 0);
+  const literalPhrase = 'jak parzyć kawę <b>bez cukru</b>';
+  const literalLink = page.locator('.wheel-table').getByRole('link', { name: literalPhrase, exact: true });
+  assert.equal(new URL(await literalLink.getAttribute('href')).searchParams.get('q'), literalPhrase);
+  for (const width of [320, 390, 768, 1280]) {
+    await page.setViewportSize({ width, height: 900 });
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), `Page overflow at ${width}`);
+    for (const wheel of await page.locator('.wheel').all()) {
+      const chart = await wheel.locator('.wheel-chart').boundingBox();
+      const data = await wheel.locator('.wheel-table').boundingBox();
+      assert.ok(data.y >= chart.y + chart.height - 1, `Table not below chart at ${width}`);
+    }
+  }
+  const selectedPhrases = ['czy kawa jest zdrowa', 'kawa dla początkujących'];
+  for (const text of selectedPhrases) await page.getByRole('checkbox', { name: `Select ${text} for a content brief`, exact: true }).check();
+  await page.getByRole('button', { name: 'Create 2 briefs', exact: true }).waitFor();
+  // Exercise the real click collector and native form data without enqueuing paid work.
+  await page.locator('#brief-form').evaluate(form => {
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      window.chartBriefForm = Object.fromEntries(new FormData(form));
+    }, { capture: true, once: true });
+  });
+  await page.getByRole('button', { name: 'Create 2 briefs', exact: true }).click();
+  const submitted = await page.evaluate(() => window.chartBriefForm);
+  assert.equal(submitted.search_id, categories);
+  assert.deepEqual(submitted.topics.split('\n').sort(), selectedPhrases.slice().sort());
+  console.log('PASS all five categories: Polish groups, no metrics, escaped phrases, four viewport sizes, cross-table selection and real form payload');
   await page.goto(`${base}/search/${empty}`, { waitUntil: 'networkidle' });
   assert.equal(await page.locator('.wheel-stage').count(), 0);
   assert.equal(await page.locator('.chart-loading:visible').count(), 0);

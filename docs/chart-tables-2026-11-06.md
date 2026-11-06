@@ -28,6 +28,14 @@ Build checks: default SSR cargo check, hydrate-target cargo check, cargo leptos 
 
 The browser tests verify the existing brief selection UI integration, not paid brief generation. Expected optional-summary API 500 responses were accepted only for the exact missing OPENROUTER_API_KEY error, as before. The historical intermittent hydration issue remains unclaimed. The user's existing app servers, including port 2999, were not restarted or deployed. The owned test server was stopped after acceptance.
 
+## Additional category and responsive validation
+
+The checked-in smoke now also loads all five wheel categories together, with actual Polish modifiers `czy`, `co`, `jak`, absent metrics, literal HTML-like phrase text and a long phrase. Both Chromium and WebKit passed: distinct table IDs, correct groups, only the three base columns when no metrics exist, literal text escaping and encoded search links. At 320, 390, 768 and 1280px every table remained below its chart and the document stayed within the viewport.
+
+Selecting phrases from two different tables updated Create 2 briefs. Clicking that real button produced native form data containing the exact two phrases and the correct search ID. A capture-phase submit listener prevented submission before the server action, so no paid brief job was created. This tests the real client collector, not paid backend generation.
+
+This stronger test initially found three existing page-level overflow sources outside the new wheel tables: the unwrapped Phrases & trends table at 320px (document width395), header navigation at 768px (width784), and WebKit's filter input minimum width at 320px (width326). Added an accessible horizontal scroll wrapper around the existing table, moved only header wrapping to the 960px breakpoint, and allowed the filter input to shrink. The complete smoke passed again in both engines after rebuilding final SSR/WASM and CSS, including all earlier chart and selection assertions. No failure assertions were removed or weakened.
+
 ## Repeatable browser test
 
 Against a matching disposable database and running server built from this revision:
