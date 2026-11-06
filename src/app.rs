@@ -14,7 +14,7 @@ use crate::prompt_discovery::{recommended, Discovery};
 use leptos::prelude::*;
 use leptos_meta::{provide_meta_context, MetaTags, Stylesheet, Title};
 use leptos_router::components::{Route, Router, Routes, A};
-use leptos_router::hooks::use_params_map;
+use leptos_router::hooks::{use_location, use_params_map};
 use leptos_router::{ParamSegment, StaticSegment};
 
 #[cfg(any(feature = "ssr", test))]
@@ -2311,24 +2311,16 @@ pub fn shell(options: LeptosOptions) -> impl IntoView {
 #[component]
 pub fn App() -> impl IntoView {
     provide_meta_context();
+    provide_context(RwSignal::new(None::<SidebarResults>));
+    provide_context(SidebarDisclosure(RwSignal::new(false)));
 
     view! {
         <Stylesheet id="leptos" href="/pkg/atp.css"/>
         <Title text="Answer the Crab - keyword question explorer"/>
         <Router>
-            <header class="site-header">
-                <A href="/"><span class="logo">"🦀 answer the crab"</span></A>
-                <nav class="site-nav">
-                    <A href="/">"Research"</A>
-                    <A href="/briefs">"Content briefs"</A>
-                    <A href="/gap">"Keyword gap"</A>
-                    <A href="/youtube">"YouTube"</A>
-                    <A href="/pages">"Pages"</A>
-                    <A href="/radar">"Radar"</A>
-                    <MySite/>
-                </nav>
-            </header>
-            <main>
+            <div class="app-layout">
+            <AppSidebar/>
+            <main class="app-main" id="main-content" tabindex="-1">
                 <Routes fallback=|| view! { <p class="empty">"Page not found."</p> }.into_view()>
                     <Route path=StaticSegment("") view=HomePage/>
                     <Route path=(StaticSegment("search"), ParamSegment("id")) view=SearchPage/>
@@ -2340,7 +2332,189 @@ pub fn App() -> impl IntoView {
                     <Route path=(StaticSegment("brief"), ParamSegment("id")) view=BriefPage/>
                 </Routes>
             </main>
+            </div>
         </Router>
+    }
+}
+
+#[derive(Clone)]
+struct SidebarResults {
+    tabs: Vec<(String, usize)>,
+    active: RwSignal<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct SidebarDisclosure(RwSignal<bool>);
+
+fn close_sidebar(open: RwSignal<bool>, restore_focus: bool) {
+    let was_open = open.get_untracked();
+    open.set(false);
+    #[cfg(feature = "hydrate")]
+    if restore_focus && was_open {
+        use wasm_bindgen::JsCast;
+        if let Some(button) = document()
+            .get_element_by_id("sidebar-menu-toggle")
+            .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
+        {
+            let _ = button.focus();
+        }
+    }
+    #[cfg(not(feature = "hydrate"))]
+    let _ = (restore_focus, was_open);
+}
+
+#[component]
+fn AppSidebar() -> impl IntoView {
+    let location = use_location();
+    let results = expect_context::<RwSignal<Option<SidebarResults>>>();
+    let SidebarDisclosure(open) = expect_context::<SidebarDisclosure>();
+    Effect::new(move |_| {
+        let _ = location.pathname.get();
+        open.set(false);
+    });
+    #[cfg(feature = "hydrate")]
+    {
+        // WebKit does not always focus a clicked button. Listen on the window
+        // so Escape also closes a pointer-opened disclosure with body focus.
+        let handle = window_event_listener(leptos::ev::keydown, move |ev| {
+            if ev.key() == "Escape" && open.get_untracked() {
+                ev.prevent_default();
+                close_sidebar(open, true);
+            }
+        });
+        on_cleanup(move || handle.remove());
+    }
+    let links = [
+        (
+            "/",
+            "Research",
+            "M10 3a7 7 0 1 0 0 14 7 7 0 0 0 0-14M15 15l6 6",
+        ),
+        (
+            "/briefs",
+            "Content briefs",
+            "M6 3h9l4 4v14H6zM14 3v5h5M9 12h7M9 16h5",
+        ),
+        ("/gap", "Keyword gap", "M4 5h6v14H4zM14 9h6v10h-6z"),
+        ("/youtube", "YouTube", "M4 5h16v14H4zM10 9l5 3-5 3z"),
+        ("/pages", "Pages", "M3 4h18v16H3zM3 9h18M8 9v11"),
+        (
+            "/radar",
+            "Radar",
+            "M12 3a9 9 0 1 0 9 9M12 7a5 5 0 1 0 5 5M12 12l8-8",
+        ),
+    ];
+    view! {
+        <a class="skip-link" href="#main-content">"Skip to content"</a>
+        <aside class="app-sidebar" aria-label="Workspace sidebar"
+            on:keydown=move |ev: leptos::ev::KeyboardEvent| {
+                if ev.key() == "Escape" && open.get() {
+                    ev.prevent_default();
+                    close_sidebar(open, true);
+                }
+            }>
+            <div class="sidebar-brand-row">
+                <a class="sidebar-brand" href="/" on:click=move |_| close_sidebar(open, true)>
+                    <span aria-hidden="true">"🦀"</span><span>"answer the crab"</span>
+                </a>
+                <button id="sidebar-menu-toggle" class="sidebar-menu-toggle" type="button"
+                    aria-controls="sidebar-navigation" aria-expanded=move || open.get().to_string()
+                    on:click=move |_| open.update(|value| *value = !*value)>
+                    {move || if open.get() { "Close" } else { "Menu" }}
+                </button>
+            </div>
+            <div id="sidebar-navigation" class="sidebar-navigation" class:is-open=move || open.get()>
+                <nav class="site-nav sidebar-global-nav" aria-label="Workspace">
+                    <p class="sidebar-label">"Workspace"</p>
+                    {links.into_iter().map(|(href, label, path)| view! {
+                        <a href=href aria-current=move || {
+                            let pathname = location.pathname.get();
+                            let active = match href {
+                                "/" => pathname == "/" || pathname.starts_with("/search/"),
+                                "/briefs" => pathname == "/briefs" || pathname.starts_with("/brief/"),
+                                _ => pathname == href || pathname.starts_with(&format!("{href}/")),
+                            };
+                            active.then_some("page")
+                        } on:click=move |_| close_sidebar(open, true)>
+                            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"
+                                stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"
+                                aria-hidden="true" focusable="false"><path d=path/></svg>
+                            <span>{label}</span>
+                        </a>
+                    }).collect_view()}
+                </nav>
+                {move || results.get().map(|navigation| view! { <ResultNavigation navigation/> })}
+                <div class="sidebar-site">
+                    <p class="sidebar-label">"My site"</p>
+                    <MySite/>
+                </div>
+            </div>
+        </aside>
+    }
+}
+
+#[component]
+fn ResultNavigation(navigation: SidebarResults) -> impl IntoView {
+    let SidebarDisclosure(open) = expect_context::<SidebarDisclosure>();
+    let active_tab = navigation.active;
+    let tab_count = navigation.tabs.len();
+    #[cfg(feature = "hydrate")]
+    let tab_ids = StoredValue::new(
+        navigation
+            .tabs
+            .iter()
+            .map(|(label, _)| format!("tab-{}", label.to_lowercase()))
+            .collect::<Vec<_>>(),
+    );
+    view! {
+        <nav class="cat-nav" aria-label="Result navigation">
+            <p class="sidebar-label">"This research"</p>
+            <div class="category-tabs" role="tablist" aria-label="Wheel categories" aria-orientation="vertical">
+                {navigation.tabs.into_iter().enumerate().map(|(index, (label, n))| {
+                    let panel_id = format!("cat-{}", label.to_lowercase());
+                    let tab_id = format!("tab-{}", label.to_lowercase());
+                    view! {
+                        <button type="button" role="tab" id=tab_id aria-controls=panel_id
+                            aria-selected=move || (active_tab.get() == index).to_string()
+                            tabindex=move || if active_tab.get() == index { "0" } else { "-1" }
+                            on:click=move |_| {
+                                active_tab.set(index);
+                                close_sidebar(open, true);
+                            }
+                            on:keydown=move |ev: leptos::ev::KeyboardEvent| {
+                                let next = match ev.key().as_str() {
+                                    "ArrowDown" | "ArrowRight" => (index + 1) % tab_count,
+                                    "ArrowUp" | "ArrowLeft" => (index + tab_count - 1) % tab_count,
+                                    "Home" => 0,
+                                    "End" => tab_count - 1,
+                                    _ => return,
+                                };
+                                ev.prevent_default();
+                                active_tab.set(next);
+                                #[cfg(feature = "hydrate")]
+                                {
+                                    use wasm_bindgen::JsCast;
+                                    if let Some(button) = document().get_element_by_id(&tab_ids.with_value(|ids| ids[next].clone()))
+                                        .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok()) {
+                                        let _ = button.focus();
+                                    }
+                                }
+                            }>
+                            <span>{label}</span><span class="count">{format!("{n}")}</span>
+                        </button>
+                    }
+                }).collect_view()}
+            </div>
+            <div class="sidebar-section-links">
+                <a href="#start" on:click=move |_| close_sidebar(open, true)>"Where to start"</a>
+                <a href="#topics" on:click=move |_| close_sidebar(open, true)>"Topics"</a>
+                <a href="#intent" title="Intent, competition, trend and CPC per phrase"
+                    on:click=move |_| close_sidebar(open, true)>"Phrases & trends"</a>
+                <a href="#engines" on:click=move |_| close_sidebar(open, true)>"Engines"</a>
+                <a href="#youtube" on:click=move |_| close_sidebar(open, true)>"YouTube"</a>
+                <a href="#ai-answers" on:click=move |_| close_sidebar(open, true)>"AI answers"</a>
+            </div>
+        </nav>
     }
 }
 
@@ -2646,57 +2820,22 @@ fn ResultView(result: SearchResult) -> impl IntoView {
                     .iter()
                     .map(|(cat, gs)| (cat.label().to_string(), gs.iter().map(|(_, v)| v.len()).sum()))
                     .collect();
-                #[cfg(feature = "hydrate")]
-                let tab_ids = StoredValue::new(tabs.iter().map(|(label, _)| {
-                    format!("tab-{}", label.to_lowercase())
-                }).collect::<Vec<_>>());
-                let tab_count = tabs.len();
+                let navigation = SidebarResults { tabs, active: active_tab };
+                let sidebar = expect_context::<RwSignal<Option<SidebarResults>>>();
+                // Effects run only after hydration. SSR and the first client render
+                // both retain the inline navigation, then hand off to the sidebar.
+                // Only the controller moves: wheel panels and checkbox state stay put.
+                let registered = RwSignal::new(false);
+                let sidebar_navigation = navigation.clone();
+                Effect::new(move |_| {
+                    sidebar.set(Some(sidebar_navigation.clone()));
+                    registered.set(true);
+                });
+                on_cleanup(move || { sidebar.try_set(None); });
                 view! {
-                    <nav class="cat-nav" aria-label="Result navigation">
-                        <div class="category-tabs" role="tablist" aria-label="Wheel categories">
-                        {tabs.into_iter().enumerate().map(|(index, (label, n))| {
-                            let panel_id = format!("cat-{}", label.to_lowercase());
-                            let tab_id = format!("tab-{}", label.to_lowercase());
-                            view! {
-                                <button type="button" role="tab" id=tab_id aria-controls=panel_id
-                                    aria-selected=move || (active_tab.get() == index).to_string()
-                                    tabindex=move || if active_tab.get() == index { "0" } else { "-1" }
-                                    on:click=move |_| active_tab.set(index)
-                                    on:keydown=move |ev: leptos::ev::KeyboardEvent| {
-                                        let next = match ev.key().as_str() {
-                                            "ArrowRight" => (index + 1) % tab_count,
-                                            "ArrowLeft" => (index + tab_count - 1) % tab_count,
-                                            "Home" => 0,
-                                            "End" => tab_count - 1,
-                                            _ => return,
-                                        };
-                                        ev.prevent_default();
-                                        active_tab.set(next);
-                                        #[cfg(feature = "hydrate")]
-                                        {
-                                            use wasm_bindgen::JsCast;
-                                            if let Some(button) = document().get_element_by_id(&tab_ids.with_value(|ids| ids[next].clone()))
-                                                .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok()) {
-                                                let _ = button.focus();
-                                            }
-                                        }
-                                    }>
-                                    {label}
-                                    <span class="count">{format!("{n}")}</span>
-                                </button>
-                            }
-                        }).collect_view()}
-                        </div>
-                        <span class="cat-sep"></span>
-                        <a href="#start">"Where to start"</a>
-                        <a href="#topics">"Topics"</a>
-                        <a href="#intent" title="Intent, competition, trend and CPC per phrase">
-                            "Phrases & trends"
-                        </a>
-                        <a href="#engines">"Engines"</a>
-                        <a href="#youtube">"YouTube"</a>
-                        <a href="#ai-answers">"AI answers"</a>
-                    </nav>
+                    {move || (!registered.get()).then(|| view! {
+                        <div class="result-inline-nav"><ResultNavigation navigation=navigation.clone()/></div>
+                    })}
                     <div class="wheels">
                         {groups.into_iter().enumerate().map(|(index, (cat, gs))| view! {
                             <CategoryBlock cat gs active_tab index/>
@@ -3778,7 +3917,7 @@ fn MySite() -> impl IntoView {
                     view! {
                         <ActionForm action=set attr:class="mysite-form">
                             <input type="text" name="domain" class="mysite-input"
-                                   placeholder="your site, e.g. kawa.pl"
+                                   placeholder="your site, e.g. kawa.pl" aria-label="Your site domain"
                                    value=d autocomplete="off"
                                    on:keydown=move |ev| if ev.key() == "Escape" { editing.set(false) }/>
                             <button type="submit" class="mysite-save"

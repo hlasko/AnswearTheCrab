@@ -169,6 +169,14 @@ page.on('response', response => {
     return error;
   }));
 });
+const showSidebar = async () => {
+  const toggle = page.locator('#sidebar-menu-toggle');
+  if (await toggle.isVisible() && await toggle.getAttribute('aria-expanded') !== 'true') await toggle.click();
+};
+const chooseTab = async name => {
+  await showSidebar();
+  await page.getByRole('tab', { name }).click();
+};
 const ready = async () => {
   await page.waitForFunction(() => {
     const stages = [...document.querySelectorAll('.wheel-stage')].filter(s => s.getClientRects().length > 0);
@@ -186,7 +194,7 @@ const ready = async () => {
   assert.ok(charts.every(c => c.namespaces.length === 1 && c.namespaces[0] === 'http://www.w3.org/2000/svg'));
   assert.equal(await page.locator('.wheel:visible .png:disabled').count(), 0);
   assert.equal(await page.locator('.wheel:visible').count(), 1);
-  assert.equal(await page.getByRole('tab', { selected: true }).count(), 1);
+  assert.equal(await page.getByRole('tab', { selected: true, includeHidden: true }).count(), 1);
   assert.equal(await page.locator('.wheel-table:visible').count(), 1);
   return charts;
 };
@@ -201,9 +209,9 @@ const ready = async () => {
   assert.equal(await page.locator('.wheel-stage').first().getAttribute('aria-busy'), 'true');
   assert.equal(await page.locator('.wheel').count(), 2);
   assert.equal(await page.locator('.wheel:visible').count(), 1, 'SSR exposes only the initial category before hydration');
-  assert.equal(await page.getByRole('tab', { selected: true }).getAttribute('aria-controls'), 'cat-questions');
   release();
   await ready();
+  assert.equal(await page.getByRole('tab', { selected: true, includeHidden: true }).getAttribute('aria-controls'), 'cat-questions');
   await page.unrouteAll({ behavior: 'wait' });
   console.log('PASS cold SSR: loading -> hydrated SVG -> enabled PNG');
 
@@ -244,10 +252,10 @@ const ready = async () => {
   const lastPick = table.locator('input.pick').last();
   await lastPick.check();
   await page.getByRole('button', { name: 'Create 2 briefs', exact: true }).waitFor();
-  await page.getByRole('tab', { name: /^Prepositions/ }).click();
+  await chooseTab(/^Prepositions/);
   await ready();
   assert.equal(await table.locator('input.pick:visible').count(), 0);
-  await page.getByRole('tab', { name: /^Questions/ }).click();
+  await chooseTab(/^Questions/);
   await ready();
   assert.equal(await table.locator('input.pick:visible').count(), 144, 'Expanded state survives category switch');
   assert.equal(await table.locator('input.pick:checked').count(), 2);
@@ -342,7 +350,8 @@ const ready = async () => {
   for (const width of [320, 390, 768, 1280]) {
     await page.setViewportSize({ width, height: 900 });
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), `Page overflow at ${width}`);
-    for (const tab of await page.getByRole('tab').all()) {
+    for (const tab of await page.locator('[role="tab"]').all()) {
+      await showSidebar();
       await tab.click();
       await ready();
       const panelId = await tab.getAttribute('aria-controls');
@@ -356,11 +365,11 @@ const ready = async () => {
   }
   const selectedPhrases = ['czy kawa jest zdrowa', 'kawa dla początkujących'];
   for (const [index, text] of selectedPhrases.entries()) {
-    await page.getByRole('tab', { name: index === 0 ? /^Questions/ : /^Prepositions/ }).click();
+    await chooseTab(index === 0 ? /^Questions/ : /^Prepositions/);
     await ready();
     await page.getByRole('checkbox', { name: `Select ${text} for a content brief`, exact: true }).check();
   }
-  await page.getByRole('tab', { name: /^Questions/ }).click();
+  await chooseTab(/^Questions/);
   await ready();
   assert.ok(await page.getByRole('checkbox', { name: `Select ${selectedPhrases[0]} for a content brief`, exact: true }).isChecked());
   await page.getByRole('button', { name: 'Create 2 briefs', exact: true }).waitFor();
@@ -378,7 +387,8 @@ const ready = async () => {
   assert.deepEqual(submitted.topics.split('\n').sort(), selectedPhrases.slice().sort());
   console.log('PASS all five categories: Polish groups, no metrics, escaped phrases, four viewport sizes, cross-table selection and real form payload');
 
-  const tabs = page.getByRole('tab');
+  const tabs = page.locator('[role="tab"]');
+  await showSidebar();
   await tabs.first().focus();
   await page.keyboard.press('ArrowRight');
   await ready();
