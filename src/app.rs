@@ -2639,24 +2639,54 @@ fn ResultView(result: SearchResult) -> impl IntoView {
                 };
                 view! { <p class="empty">{msg}</p> }.into_any()
             } else {
-                // Four wheels at ~900px each run to several screens, so a
-                // jump bar with counts sits above them, like the category
-                // tabs in AnswerThePublic's header.
+                // Keep every panel mounted so selection and expansion survive
+                // tab changes. The first available group is deterministic on SSR.
+                let active_tab = RwSignal::new(0usize);
                 let tabs: Vec<(String, usize)> = groups
                     .iter()
                     .map(|(cat, gs)| (cat.label().to_string(), gs.iter().map(|(_, v)| v.len()).sum()))
                     .collect();
+                #[cfg(feature = "hydrate")]
+                let tab_ids = StoredValue::new(tabs.iter().map(|(label, _)| {
+                    format!("tab-{}", label.to_lowercase())
+                }).collect::<Vec<_>>());
+                let tab_count = tabs.len();
                 view! {
-                    <nav class="cat-nav">
-                        {tabs.into_iter().map(|(label, n)| {
-                            let href = format!("#cat-{}", label.to_lowercase());
+                    <nav class="cat-nav" aria-label="Result navigation">
+                        <div class="category-tabs" role="tablist" aria-label="Wheel categories">
+                        {tabs.into_iter().enumerate().map(|(index, (label, n))| {
+                            let panel_id = format!("cat-{}", label.to_lowercase());
+                            let tab_id = format!("tab-{}", label.to_lowercase());
                             view! {
-                                <a href=href>
+                                <button type="button" role="tab" id=tab_id aria-controls=panel_id
+                                    aria-selected=move || (active_tab.get() == index).to_string()
+                                    tabindex=move || if active_tab.get() == index { "0" } else { "-1" }
+                                    on:click=move |_| active_tab.set(index)
+                                    on:keydown=move |ev: leptos::ev::KeyboardEvent| {
+                                        let next = match ev.key().as_str() {
+                                            "ArrowRight" => (index + 1) % tab_count,
+                                            "ArrowLeft" => (index + tab_count - 1) % tab_count,
+                                            "Home" => 0,
+                                            "End" => tab_count - 1,
+                                            _ => return,
+                                        };
+                                        ev.prevent_default();
+                                        active_tab.set(next);
+                                        #[cfg(feature = "hydrate")]
+                                        {
+                                            use wasm_bindgen::JsCast;
+                                            if let Some(button) = document().get_element_by_id(&tab_ids.with_value(|ids| ids[next].clone()))
+                                                .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok()) {
+                                                let _ = button.focus();
+                                            }
+                                        }
+                                    }>
                                     {label}
                                     <span class="count">{format!("{n}")}</span>
-                                </a>
+                                </button>
                             }
                         }).collect_view()}
+                        </div>
                         <span class="cat-sep"></span>
                         <a href="#start">"Where to start"</a>
                         <a href="#topics">"Topics"</a>
@@ -2668,8 +2698,8 @@ fn ResultView(result: SearchResult) -> impl IntoView {
                         <a href="#ai-answers">"AI answers"</a>
                     </nav>
                     <div class="wheels">
-                        {groups.into_iter().map(|(cat, gs)| view! {
-                            <CategoryBlock cat gs/>
+                        {groups.into_iter().enumerate().map(|(index, (cat, gs))| view! {
+                            <CategoryBlock cat gs active_tab index/>
                         }).collect_view()}
                     </div>
                 }.into_any()
@@ -6021,7 +6051,12 @@ fn ChangeList(title: &'static str, items: Vec<Suggestion>, kind: &'static str) -
 }
 
 #[component]
-fn CategoryBlock(cat: Category, gs: Vec<ModifierGroup>) -> impl IntoView {
+fn CategoryBlock(
+    cat: Category,
+    gs: Vec<ModifierGroup>,
+    active_tab: RwSignal<usize>,
+    index: usize,
+) -> impl IntoView {
     let total: usize = gs.iter().map(|(_, v)| v.len()).sum();
 
     // A single category can hold hundreds of phrases; rendering all of them made
@@ -6081,22 +6116,39 @@ fn CategoryBlock(cat: Category, gs: Vec<ModifierGroup>) -> impl IntoView {
     let chart_failed = RwSignal::new(false);
     let chart_attempt = RwSignal::new(0u32);
     let chart_groups = StoredValue::new(gs.clone());
+    #[cfg(feature = "hydrate")]
+    let chart_generation = RwSignal::new(0u64);
 
     #[cfg(feature = "hydrate")]
     Effect::new(move |_| {
         chart_attempt.track();
+        let active = active_tab.get() == index;
+        let generation = chart_generation.get_untracked().wrapping_add(1);
+        chart_generation.set(generation);
+        chart_ready.set(false);
+        chart_failed.set(false);
+        if !active {
+            return;
+        }
+        // Both frames must still belong to this activation/retry. In particular,
+        // an old callback cannot publish a zero-size error after a fast switch.
+        let is_current = move || {
+            active_tab.try_get_untracked() == Some(index)
+                && chart_generation.try_get_untracked() == Some(generation)
+        };
         if let Some(container) = wheel_ref.get() {
-            chart_ready.set(false);
-            chart_failed.set(false);
             // Let the mounted SVG reach layout before exposing it. Two frames
             // also allow the loading state to paint during client navigation.
             // Callbacks can outlive navigation: try_set avoids disposed signals.
             use leptos::leptos_dom::helpers::request_animation_frame_with_handle;
             if request_animation_frame_with_handle(move || {
-                if chart_ready.try_get_untracked().is_none() {
+                if !is_current() {
                     return;
                 }
                 if request_animation_frame_with_handle(move || {
+                    if !is_current() {
+                        return;
+                    }
                     use wasm_bindgen::JsCast;
                     let el: &web_sys::Element = container.unchecked_ref();
                     let ready = el.query_selector("svg").ok().flatten().is_some_and(|svg| {
@@ -6118,12 +6170,12 @@ fn CategoryBlock(cat: Category, gs: Vec<ModifierGroup>) -> impl IntoView {
                     let _ = chart_ready.try_set(ready);
                     let _ = chart_failed.try_set(!ready);
                 })
-                .is_err()
+                .is_err() && is_current()
                 {
                     let _ = chart_failed.try_set(true);
                 }
             })
-            .is_err()
+            .is_err() && is_current()
             {
                 chart_failed.set(true);
             }
@@ -6144,7 +6196,9 @@ fn CategoryBlock(cat: Category, gs: Vec<ModifierGroup>) -> impl IntoView {
     };
 
     view! {
-        <section class="wheel" id=format!("cat-{}", cat.label().to_lowercase())>
+        <section class="wheel" id=format!("cat-{}", cat.label().to_lowercase())
+                 role="tabpanel" aria-labelledby=format!("tab-{}", cat.label().to_lowercase())
+                 tabindex="0" hidden=move || active_tab.get() != index>
             <h2>
                 {cat.label()} <span class="count">{format!("{total}")}</span>
                 <button class="png" on:click=save_png disabled=move || !chart_ready.get()

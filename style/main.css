@@ -1198,6 +1198,27 @@ body {
 }
 .cat-nav a:hover { background: #fff; color: var(--ink); box-shadow: var(--ring); border-color: transparent; }
 .cat-nav .count { color: var(--ink-3); margin-left: 4px; }
+.category-tabs { display: flex; flex: 0 0 auto; gap: 6px; }
+.category-tabs [role="tab"] {
+  background: transparent;
+  border: 0;
+  border-radius: 999px;
+  padding: 5px 12px;
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.category-tabs [role="tab"]:hover { background: #fff; color: var(--ink); }
+.category-tabs [role="tab"][aria-selected="true"] {
+  background: var(--ink);
+  color: #fff;
+}
+.category-tabs [aria-selected="true"] .count { color: inherit; }
+.category-tabs [role="tab"]:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.wheel[hidden] { display: none !important; }
 .cat-sep { background: var(--line); }
 
 /* Every section is one white card on the canvas */

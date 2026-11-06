@@ -41,7 +41,7 @@ const empty = '66666666-6666-4666-8666-666666666666';
 const categories = '77777777-7777-4777-8777-777777777777';
 sql(`
   insert into searches(id, keyword, language, country, source, status, suggestion_count) values
-  ('${done}', 'Chart test coffee', 'en', 'us', 'google', 'done', 144),
+  ('${done}', 'Chart test coffee', 'en', 'us', 'google', 'done', 145),
   ('${pending}', 'Chart test polling', 'en', 'us', 'google', 'pending', 0),
   ('${empty}', 'Chart test empty', 'en', 'us', 'google', 'done', 0),
   ('${categories}', 'Chart test Polish tables', 'pl', 'pl', 'google', 'done', 7)
@@ -54,6 +54,7 @@ sql(`
   update suggestions set cpc=0, bing_volume=0, competition=0
     where search_id='${done}' and text='coffee question 1 phrase 12';
   insert into suggestions(search_id,text,category,modifier) values
+    ('${done}', 'coffee for breakfast', 'prepositions', 'for'),
     ('${categories}', 'czy kawa jest zdrowa', 'questions', 'czy'),
     ('${categories}', 'co daje kawa', 'questions', 'co'),
     ('${categories}', 'jak parzyć kawę <b>bez cukru</b>', 'questions', 'jak'),
@@ -170,12 +171,12 @@ page.on('response', response => {
 });
 const ready = async () => {
   await page.waitForFunction(() => {
-    const stages = [...document.querySelectorAll('.wheel-stage')];
-    return stages.length > 0 && stages.every(s => s.getAttribute('aria-busy') === 'false'
+    const stages = [...document.querySelectorAll('.wheel-stage')].filter(s => s.getClientRects().length > 0);
+    return stages.length === 1 && stages.every(s => s.getAttribute('aria-busy') === 'false'
       && s.querySelector('.chart-ready') && s.querySelector('.chart-loading').hidden
       && s.querySelector('.chart-error').hidden);
   });
-  const charts = await page.locator('.wheel-svg').evaluateAll(elements => elements.map(svg => ({
+  const charts = await page.locator('.wheel:visible .wheel-svg').evaluateAll(elements => elements.map(svg => ({
     namespaces: [...new Set([svg, ...svg.querySelectorAll('*')].map(n => n.namespaceURI))],
     spokes: svg.querySelectorAll('.spoke').length,
     painted: [...svg.querySelectorAll('.spoke')].every(n => n.getBBox().width > 0 && n.getBBox().height > 0),
@@ -183,7 +184,10 @@ const ready = async () => {
   })));
   assert.ok(charts.every(c => c.spokes > 0 && c.painted && c.visible === 'visible'));
   assert.ok(charts.every(c => c.namespaces.length === 1 && c.namespaces[0] === 'http://www.w3.org/2000/svg'));
-  assert.equal(await page.locator('.wheel .png:disabled').count(), 0);
+  assert.equal(await page.locator('.wheel:visible .png:disabled').count(), 0);
+  assert.equal(await page.locator('.wheel:visible').count(), 1);
+  assert.equal(await page.getByRole('tab', { selected: true }).count(), 1);
+  assert.equal(await page.locator('.wheel-table:visible').count(), 1);
   return charts;
 };
   // Slow initial hydration: spinner is real, chart hidden, export disabled.
@@ -195,6 +199,9 @@ const ready = async () => {
   assert.equal(await page.locator('.wheel-content').first().evaluate(e => getComputedStyle(e).visibility), 'hidden');
   assert.ok(await page.locator('.wheel .png').first().isDisabled());
   assert.equal(await page.locator('.wheel-stage').first().getAttribute('aria-busy'), 'true');
+  assert.equal(await page.locator('.wheel').count(), 2);
+  assert.equal(await page.locator('.wheel:visible').count(), 1, 'SSR exposes only the initial category before hydration');
+  assert.equal(await page.getByRole('tab', { selected: true }).getAttribute('aria-controls'), 'cat-questions');
   release();
   await ready();
   await page.unrouteAll({ behavior: 'wait' });
@@ -237,6 +244,13 @@ const ready = async () => {
   const lastPick = table.locator('input.pick').last();
   await lastPick.check();
   await page.getByRole('button', { name: 'Create 2 briefs', exact: true }).waitFor();
+  await page.getByRole('tab', { name: /^Prepositions/ }).click();
+  await ready();
+  assert.equal(await table.locator('input.pick:visible').count(), 0);
+  await page.getByRole('tab', { name: /^Questions/ }).click();
+  await ready();
+  assert.equal(await table.locator('input.pick:visible').count(), 144, 'Expanded state survives category switch');
+  assert.equal(await table.locator('input.pick:checked').count(), 2);
   await page.locator('.wheel .expand').first().click();
   assert.equal(await table.locator('input.pick:visible').count(), 72);
   assert.equal(await table.locator('input.pick:checked').count(), 2);
@@ -328,14 +342,27 @@ const ready = async () => {
   for (const width of [320, 390, 768, 1280]) {
     await page.setViewportSize({ width, height: 900 });
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), `Page overflow at ${width}`);
-    for (const wheel of await page.locator('.wheel').all()) {
+    for (const tab of await page.getByRole('tab').all()) {
+      await tab.click();
+      await ready();
+      const panelId = await tab.getAttribute('aria-controls');
+      const wheel = page.locator(`[id="${panelId}"]`);
+      assert.equal(await wheel.getAttribute('role'), 'tabpanel');
+      assert.equal(await wheel.getAttribute('aria-labelledby'), await tab.getAttribute('id'));
       const chart = await wheel.locator('.wheel-chart').boundingBox();
       const data = await wheel.locator('.wheel-table').boundingBox();
       assert.ok(data.y >= chart.y + chart.height - 1, `Table not below chart at ${width}`);
     }
   }
   const selectedPhrases = ['czy kawa jest zdrowa', 'kawa dla początkujących'];
-  for (const text of selectedPhrases) await page.getByRole('checkbox', { name: `Select ${text} for a content brief`, exact: true }).check();
+  for (const [index, text] of selectedPhrases.entries()) {
+    await page.getByRole('tab', { name: index === 0 ? /^Questions/ : /^Prepositions/ }).click();
+    await ready();
+    await page.getByRole('checkbox', { name: `Select ${text} for a content brief`, exact: true }).check();
+  }
+  await page.getByRole('tab', { name: /^Questions/ }).click();
+  await ready();
+  assert.ok(await page.getByRole('checkbox', { name: `Select ${selectedPhrases[0]} for a content brief`, exact: true }).isChecked());
   await page.getByRole('button', { name: 'Create 2 briefs', exact: true }).waitFor();
   // Exercise the real click collector and native form data without enqueuing paid work.
   await page.locator('#brief-form').evaluate(form => {
@@ -350,8 +377,64 @@ const ready = async () => {
   assert.equal(submitted.search_id, categories);
   assert.deepEqual(submitted.topics.split('\n').sort(), selectedPhrases.slice().sort());
   console.log('PASS all five categories: Polish groups, no metrics, escaped phrases, four viewport sizes, cross-table selection and real form payload');
+
+  const tabs = page.getByRole('tab');
+  await tabs.first().focus();
+  await page.keyboard.press('ArrowRight');
+  await ready();
+  assert.equal(await tabs.nth(1).getAttribute('aria-selected'), 'true');
+  assert.ok(await tabs.nth(1).evaluate(el => el === document.activeElement));
+  await page.keyboard.press('End');
+  await ready();
+  assert.equal(await tabs.last().getAttribute('aria-selected'), 'true');
+  await page.keyboard.press('ArrowRight');
+  await ready();
+  assert.equal(await tabs.first().getAttribute('aria-selected'), 'true');
+  await page.keyboard.press('ArrowLeft');
+  await ready();
+  assert.equal(await tabs.last().getAttribute('aria-selected'), 'true');
+  await page.keyboard.press('Home');
+  await ready();
+  assert.equal(await tabs.first().getAttribute('aria-selected'), 'true');
+  assert.equal(await page.locator('[role="tab"][tabindex="0"]').count(), 1);
+  await page.evaluate(async () => {
+    const buttons = [...document.querySelectorAll('[role="tab"]')];
+    for (let n = 0; n < 30; n++) {
+      buttons[n % buttons.length].click();
+      if (n % 2) await new Promise(requestAnimationFrame);
+    }
+    buttons[2].click();
+  });
+  await ready();
+  assert.equal(await page.locator('.wheel:visible').getAttribute('id'), 'cat-comparisons');
+  assert.equal(await page.locator('.chart-error:not([hidden])').count(), 0);
+  const switchedDownloadEvent = page.waitForEvent('download');
+  void switchedDownloadEvent.catch(() => {});
+  await page.locator('.wheel:visible .png').click();
+  const switchedDownload = await switchedDownloadEvent;
+  assert.equal(switchedDownload.suggestedFilename(), 'comparisons.png');
+  const switchedBytes = await readFile(await switchedDownload.path());
+  assert.equal(switchedBytes.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+  await page.getByRole('link', { name: 'Phrases & trends', exact: true }).click();
+  assert.equal(new URL(page.url()).hash, '#intent');
+  assert.equal(await page.locator('.wheel:visible').getAttribute('id'), 'cat-comparisons');
+  const filter = page.getByRole('searchbox', { name: 'Filter suggestions', exact: true });
+  await filter.fill('aromatyczna');
+  await ready();
+  assert.equal(await tabs.count(), 1);
+  assert.equal(await page.locator('.wheel:visible').getAttribute('id'), 'cat-alphabeticals');
+  await filter.fill('no-matching-phrase-918273');
+  await page.getByText('No suggestions match that filter.', { exact: true }).waitFor();
+  assert.equal(await tabs.count(), 0);
+  assert.equal(await page.locator('.wheel:visible').count(), 0);
+  await filter.fill('');
+  await ready();
+  assert.equal(await tabs.count(), 5);
+  assert.equal(await page.locator('.wheel:visible').getAttribute('id'), 'cat-questions');
+  console.log('PASS category tabs: SSR single panel, state retention, keyboard focus/wrap, rapid switching, active PNG, other section links, filter fallback');
   await page.goto(`${base}/search/${empty}`, { waitUntil: 'networkidle' });
   assert.equal(await page.locator('.wheel-stage').count(), 0);
+  assert.equal(await page.getByRole('tab').count(), 0);
   assert.equal(await page.locator('.chart-loading:visible').count(), 0);
   const httpFailures = (await Promise.all(httpChecks)).filter(Boolean);
   if (httpFailures.length) throw httpFailures[0];
