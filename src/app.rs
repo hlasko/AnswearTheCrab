@@ -2480,6 +2480,14 @@ fn ResultNavigation(navigation: SidebarResults) -> impl IntoView {
                             on:click=move |_| {
                                 active_tab.set(index);
                                 close_sidebar(open, true);
+                                #[cfg(feature = "hydrate")]
+                                request_animation_frame(move || {
+                                    // The sidebar stays visible while the wheel can be far below
+                                    // the result summary. Reveal the selected panel after rendering.
+                                    if let Ok(Some(panel)) = document().query_selector(".wheel[role='tabpanel']:not([hidden])") {
+                                        panel.scroll_into_view();
+                                    }
+                                });
                             }
                             on:keydown=move |ev: leptos::ev::KeyboardEvent| {
                                 let next = match ev.key().as_str() {
