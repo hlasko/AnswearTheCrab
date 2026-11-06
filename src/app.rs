@@ -6057,8 +6057,22 @@ fn CategoryBlock(cat: Category, gs: Vec<ModifierGroup>) -> impl IntoView {
     .into_iter()
     .flatten()
     .collect();
-    // Few groups: the wheel sits beside its lists. Many (A to Z): stacked.
-    let split = gs.len() <= 8;
+    // Only expose metric columns supplied by this category's provider.
+    let has_volume = gs
+        .iter()
+        .flat_map(|(_, v)| v)
+        .any(|s| s.search_volume.is_some());
+    let has_bing = gs
+        .iter()
+        .flat_map(|(_, v)| v)
+        .any(|s| s.bing_volume.is_some());
+    let has_cpc = gs.iter().flat_map(|(_, v)| v).any(|s| s.cpc.is_some());
+    let has_competition = gs
+        .iter()
+        .flat_map(|(_, v)| v)
+        .any(|s| s.competition.is_some());
+    let table_id = format!("phrases-{}", cat.label().to_lowercase());
+    let table_controls = table_id.clone();
 
     let wheel_ref = NodeRef::<leptos::html::Div>::new();
     let chart_ready = RwSignal::new(false);
@@ -6136,7 +6150,7 @@ fn CategoryBlock(cat: Category, gs: Vec<ModifierGroup>) -> impl IntoView {
                     "PNG"
                 </button>
             </h2>
-            <div class="wheel-body" class:wheel-split=split>
+            <div class="wheel-body">
             <div class="wheel-chart">
                 <div class="wheel-stage" aria-busy=move || (!chart_ready.get() && !chart_failed.get()).to_string()>
                     <div class="chart-loading" role="status" aria-live="polite"
@@ -6166,60 +6180,49 @@ fn CategoryBlock(cat: Category, gs: Vec<ModifierGroup>) -> impl IntoView {
                     </dl>
                 })}
             </div>
-            <div class="columns">
-                {gs.into_iter().map(|(modifier, items)| {
-                    let shown = items.len().min(PREVIEW_PER_MODIFIER);
-                    let more = items.len() - shown;
-                    view! {
-                        <div class="col">
-                            <h3>{modifier} <span class="col-count">{items.len()}</span></h3>
-                            <ul>
-                                {items.into_iter().enumerate().map(|(i, s)| {
-                                    let href = format!("https://www.google.com/search?q={}", urlencode(&s.text));
-                                    // Bing rides in the tooltip: the four
-                                    // list columns are ~250px, and a fourth
-                                    // chip broke every phrase into one word
-                                    // per line. The Bing numbers live in the
-                                    // strip at the top and the phrase table.
-                                    let bing = s.bing_volume;
-                                    let volume = s.search_volume.map(|v| {
-                                        let title = match bing {
-                                            Some(b) => format!("{} on Google, {} on Bing", format_volume(v), format_volume(b)),
-                                            None => "monthly searches".to_string(),
-                                        };
-                                        view! { <span class="vol" title=title>{format_volume(v)}</span> }
-                                    });
-                                    // CPC says what advertisers pay for this
-                                    // phrase, which is the plainest read on
-                                    // whether it carries buying intent.
-                                    let cpc = s.cpc.filter(|c| *c > 0.0).map(|c| view! {
-                                        <span class="cpc" title="cost per click">{format!("${c:.2}")}</span>
-                                    });
-                                    let beyond_preview = i >= PREVIEW_PER_MODIFIER;
-                                    let text = s.text.clone();
-                                    view! {
-                                        <li class:hidden-item=move || beyond_preview && !expanded.get()>
-                                            <input type="checkbox" class="pick" value=text
-                                                   aria-label="pick this phrase for a content brief"/>
-                                            <a href=href target="_blank" rel="noreferrer">{s.text.clone()}</a>
-                                            {volume}
-                                            {cpc}
-                                        </li>
-                                    }
-                                }).collect_view()}
-                            </ul>
-                            {(more > 0).then(|| view! {
-                                <p class="col-more" class:hidden-item=move || expanded.get()>
-                                    {format!("+{more} more")}
-                                </p>
-                            })}
-                        </div>
-                    }
-                }).collect_view()}
+            <div class="wheel-table-scroll" role="region" tabindex="0"
+                 aria-label=format!("{} phrase data", cat.label())>
+                <table class="intent-table wheel-table" id=table_id>
+                    <caption>{move || if expanded.get() || hidden == 0 {
+                        format!("All {total} phrases. Select phrases for a content brief.")
+                    } else {
+                        format!("Showing {} of {total} phrases. Select phrases for a content brief.", total - hidden)
+                    }}</caption>
+                    <thead><tr>
+                        <th scope="col">"Select"</th>
+                        <th scope="col">"Group"</th>
+                        <th scope="col">"Keyword phrase"</th>
+                        {has_volume.then(|| view! { <th scope="col" class="num">"Google / month"</th> })}
+                        {has_bing.then(|| view! { <th scope="col" class="num">"Bing / month"</th> })}
+                        {has_cpc.then(|| view! { <th scope="col" class="num">"CPC (USD)"</th> })}
+                        {has_competition.then(|| view! { <th scope="col" class="num">"Paid competition (0–100)"</th> })}
+                    </tr></thead>
+                    <tbody>
+                        {gs.into_iter().flat_map(|(_, items)| items.into_iter().enumerate()).map(|(i, s)| {
+                            let href = format!("https://www.google.com/search?q={}", urlencode(&s.text));
+                            let beyond_preview = i >= PREVIEW_PER_MODIFIER;
+                            let label = format!("Select {} for a content brief", s.text);
+                            view! {
+                                <tr class:hidden-item=move || beyond_preview && !expanded.get()>
+                                    <td class="select-cell">
+                                        <input type="checkbox" class="pick" value=s.text.clone() aria-label=label/>
+                                    </td>
+                                    <td class="group-cell">{s.modifier}</td>
+                                    <td class="phrase-cell"><a href=href target="_blank" rel="noreferrer">{s.text}</a></td>
+                                    {has_volume.then(|| view! { <td class="num">{s.search_volume.map(|v| v.to_string()).unwrap_or_else(|| "Unknown".into())}</td> })}
+                                    {has_bing.then(|| view! { <td class="num">{s.bing_volume.map(|v| v.to_string()).unwrap_or_else(|| "Unknown".into())}</td> })}
+                                    {has_cpc.then(|| view! { <td class="num cpc-cell">{s.cpc.map(|v| format!("${v:.2}")).unwrap_or_else(|| "Unknown".into())}</td> })}
+                                    {has_competition.then(|| view! { <td class="num">{s.competition.map(|v| v.to_string()).unwrap_or_else(|| "Unknown".into())}</td> })}
+                                </tr>
+                            }
+                        }).collect_view()}
+                    </tbody>
+                </table>
             </div>
             </div>
             {(hidden > 0).then(|| view! {
-                <button class="expand" on:click=move |_| expanded.update(|e| *e = !*e)>
+                <button class="expand" aria-controls=table_controls aria-expanded=move || expanded.get().to_string()
+                        on:click=move |_| expanded.update(|e| *e = !*e)>
                     {move || if expanded.get() {
                         "Show less".to_string()
                     } else {

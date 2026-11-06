@@ -1,0 +1,43 @@
+# Wheel phrase tables, 2026-11-06
+
+## Request and interpretation
+
+The user requested dataframes under wheel charts for groups such as Polish `czy`, `co`, and other modifiers, with a checker. Implemented this as semantic data tables with a checkbox per phrase, using the existing content-brief selection contract. Group values come from actual suggestion modifiers, not a hard-coded vocabulary. This is not a spreadsheet editor or a new fact-checking service.
+
+## Behavior
+
+Every category now places its table below the chart and chart facts, on desktop and mobile. Columns are Select, Group, Keyword phrase, plus category-populated Google/month, Bing/month, CPC USD and paid competition (0–100). Missing values within an available column say Unknown. Known zero values remain zero. Entirely unavailable metric columns are omitted. Links continue opening the phrase in Google.
+
+The existing six-phrases-per-modifier preview remains. Show all/Show less hides rows without unmounting them, preserving selection. A caption states the displayed count, the expansion button exposes aria-expanded/aria-controls, and checkboxes identify the phrase. Input class/value and bubbling change events remain compatible with BriefBar. A focusable horizontal scrolling region contains wide tables without widening the mobile page.
+
+## Requirement-to-observation map
+
+Real compiled Leptos SSR/WASM was tested on an isolated server at port 3021 with a fresh disposable `atp_chart_tables_20261106_1647` database and paid provider credentials disabled. Both Chromium and WebKit passed the checked-in `scripts/chart-smoke.mjs` workflow.
+
+| Requirement | Observed acceptance |
+| --- | --- |
+| Table underneath chart | Bounding boxes confirmed table below chart on 1280px desktop and 390px mobile, including one-group and twelve-group categories. |
+| Underlying phrase data and groups | All 144 fixture phrases were present. Exact Group, Phrase and metric cell values matched database fixtures. |
+| Metric availability and accuracy | All seven headings appeared for populated metrics. Bing=0, CPC=$0.00, competition=0 remained zero; missing metrics showed Unknown. Polling fixture omitted all unsupported columns. |
+| Checkboxes | Selecting rows updated the actual Create briefs button to 1 and 2, and deselection restored its empty state. Accessible names included phrase text. Mobile keyboard Space toggled selection. |
+| Preview/full data and selection retention | 72 preview rows became 144 with Show all. Two checked rows remained checked across collapse and expansion, including a hidden row. |
+| Mobile layout | Document width did not exceed viewport; the table's own scrolling region had overflow. A mobile screenshot was inspected. |
+| Existing chart behavior | Delayed WASM spinner, first SPA navigation without reload, correct SVG namespaces/painted spokes, real PNG downloads, injected chart error/retry, pending-to-done polling, reduced motion and empty results all passed. |
+
+Build checks: default SSR cargo check, hydrate-target cargo check, cargo leptos build with a separate site-root, node syntax and six diagnostic-buffer unit tests passed. No new packages.
+
+The browser tests verify the existing brief selection UI integration, not paid brief generation. Expected optional-summary API 500 responses were accepted only for the exact missing OPENROUTER_API_KEY error, as before. The historical intermittent hydration issue remains unclaimed. The user's existing app servers, including port 2999, were not restarted or deployed. The owned test server was stopped after acceptance.
+
+## Repeatable browser test
+
+Against a matching disposable database and running server built from this revision:
+
+```sh
+ATP_SMOKE_ALLOW_FIXTURES=1 \
+ATP_CHART_TEST_DATABASE_URL=postgresql:///atp_chart_YOUR_DISPOSABLE_DATABASE \
+ATP_CHART_BASE_URL=http://127.0.0.1:YOUR_TEST_PORT \
+ATP_CHART_BROWSER=chromium \
+npm --prefix scripts run test:chart-smoke
+```
+
+Use a lowercase database name matching the script guard, and repeat with ATP_CHART_BROWSER=webkit. Do not run both simultaneously against the same database because the smoke fixture is mutated.

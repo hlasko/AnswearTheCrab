@@ -49,6 +49,8 @@ sql(`
   select '${done}', 'coffee question ' || g || ' phrase ' || n, 'questions', 'group ' || g, n*100, 1.25
   from generate_series(1,12) g cross join generate_series(1,12) n
   on conflict do nothing;
+  update suggestions set cpc=0, bing_volume=0, competition=0
+    where search_id='${done}' and text='coffee question 1 phrase 12';
 `);
 const engine = process.env.ATP_CHART_BROWSER === 'webkit' ? webkit : chromium;
 const browser = await engine.launch({ headless: true });
@@ -198,6 +200,44 @@ const ready = async () => {
   assert.equal(await page.evaluate(() => window.chartNavigationMarker), 'retained');
   console.log('PASS first SPA navigation: SVG-only nodes with nonzero graphics bounds', JSON.stringify(spaCharts));
 
+  // The wheel's underlying phrases are readable and selectable below the chart.
+  const table = page.locator('.wheel-table').first();
+  await table.waitFor({ state: 'visible' });
+  assert.equal(await table.locator('tbody input.pick').count(), 144);
+  assert.equal(await table.locator('tbody input.pick:visible').count(), 72);
+  assert.deepEqual(await table.locator('thead th').allTextContents(),
+    ['Select', 'Group', 'Keyword phrase', 'Google / month', 'Bing / month', 'CPC (USD)', 'Paid competition (0–100)']);
+  const zeroRow = table.locator('tr').filter({ has: page.locator('input.pick[value="coffee question 1 phrase 12"]') });
+  assert.deepEqual((await zeroRow.locator('td').allTextContents()).slice(1),
+    ['group 1', 'coffee question 1 phrase 12', '1200', '0', '$0.00', '0']);
+  const unknownRow = table.locator('tr').filter({ has: page.locator('input.pick[value="coffee question 1 phrase 11"]') });
+  assert.deepEqual((await unknownRow.locator('td').allTextContents()).slice(1),
+    ['group 1', 'coffee question 1 phrase 11', '1100', 'Unknown', '$1.25', 'Unknown']);
+  const chartBox = await page.locator('.wheel-chart').first().boundingBox();
+  const tableBox = await table.boundingBox();
+  assert.ok(tableBox.y >= chartBox.y + chartBox.height - 1, 'Table must be below the wheel on desktop');
+  const firstPick = table.locator('input.pick:visible').first();
+  const phrase = await firstPick.inputValue();
+  assert.ok((await firstPick.getAttribute('aria-label'))?.includes(phrase));
+  assert.ok((await firstPick.locator('xpath=ancestor::tr').innerText()).includes(phrase));
+  await firstPick.check();
+  await page.getByRole('button', { name: 'Create 1 brief', exact: true }).waitFor();
+  await page.locator('.wheel .expand').first().click();
+  assert.equal(await table.locator('input.pick:visible').count(), 144);
+  const lastPick = table.locator('input.pick').last();
+  await lastPick.check();
+  await page.getByRole('button', { name: 'Create 2 briefs', exact: true }).waitFor();
+  await page.locator('.wheel .expand').first().click();
+  assert.equal(await table.locator('input.pick:visible').count(), 72);
+  assert.equal(await table.locator('input.pick:checked').count(), 2);
+  await page.locator('.wheel .expand').first().click();
+  assert.ok(await lastPick.isChecked(), 'Expanding again retains hidden selections');
+  await lastPick.uncheck();
+  await firstPick.uncheck();
+  await page.getByRole('button', { name: 'Create briefs', exact: true }).waitFor();
+  await page.locator('.wheel .expand').first().click();
+  console.log('PASS data table: 144 phrases, preview, below-chart layout, accessible checkboxes, brief count, selection retention');
+
   const downloadEvent = page.waitForEvent('download');
   void downloadEvent.catch(() => {});
   await page.locator('.wheel .png').first().click();
@@ -239,6 +279,25 @@ const ready = async () => {
   await page.setViewportSize({ width: 390, height: 844 });
   await ready();
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+  const mobileTable = page.locator('.wheel-table').first();
+  assert.equal(await mobileTable.locator('tbody input.pick').count(), 1);
+  assert.deepEqual(await mobileTable.locator('thead th').allTextContents(),
+    ['Select', 'Group', 'Keyword phrase', 'Google / month']);
+  assert.ok(await page.locator('.wheel-table-scroll').first().evaluate(el => el.scrollWidth > el.clientWidth));
+  const mobileRow = mobileTable.locator('tbody tr').filter({ has: page.locator('input.pick') }).first();
+  assert.match(await mobileRow.innerText(), /how to brew coffee/);
+  assert.match(await mobileRow.innerText(), /100/);
+  const mobilePick = mobileTable.locator('input.pick').first();
+  await mobilePick.focus();
+  await page.keyboard.press('Space');
+  assert.ok(await mobilePick.isChecked());
+  await page.getByRole('button', { name: 'Create 1 brief', exact: true }).waitFor();
+  await page.keyboard.press('Space');
+  assert.equal(await mobilePick.isChecked(), false);
+  const mobileChartBox = await page.locator('.wheel-chart').first().boundingBox();
+  const mobileTableBox = await mobileTable.boundingBox();
+  assert.ok(mobileTableBox.y >= mobileChartBox.y + mobileChartBox.height - 1);
+  console.log('PASS mobile data table: polling row, volume, keyboard selection, below-chart layout, no page overflow');
   await page.emulateMedia({ reducedMotion: 'reduce' });
   assert.equal(await page.locator('.chart-loading .spinner').first().evaluate(e => getComputedStyle(e).animationName), 'none');
   const output = process.env.JCODE_SCRATCH_DIR;
