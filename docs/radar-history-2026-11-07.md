@@ -38,4 +38,10 @@ Acceptance exposed a pre-hydration input race: controlled form values could clea
 
 Built the standard `target/site` bundle and restarted the existing app instances on ports 2999 and 3002 with `run.sh --no-build --kill`, applying the additive migration at startup. Read-only checks against both live instances passed in Chromium and WebKit: history loaded from the actual database, the form became enabled after hydration, sidebar rendered and no page errors occurred. No test searches were inserted into the user's database. Final test screenshots in scratch `radar-history-8HxEz1` were inspected on desktop and mobile. No git push was performed.
 
+## Additional live instance correction
 
+A later user report exposed another repository-root app process on port **2998**, started before the history feature. It shared the updated `target/site` client assets but its running server binary had no history endpoint. The exact `POST /api/list_radar_history11243081513878115431` returned `404 text/html` with the app's Page not found document, reproducing the reported deserialization error. The same request on 2999 and 3002 returned JSON.
+
+Restarted only the confirmed stale app on 2998, preserving its address and database. The exact POST now returns `200 application/json` on all three ports. Chromium and WebKit passed live history load and Refresh history on each port. A separate browser replayed the captured pre-fix HTML response and recovered by clicking Refresh history without reloading the page. The scratch test server on 3018 was identified by its working directory and left untouched. No search rows were added during these checks.
+
+Before future client-bundle changes, enumerate **all** `atp` listening processes with their ports and working directories, rather than assuming the last two known ports are the full deployment. Repository-root processes sharing `target/site` must use a matching server binary. A test instance with its own asset root is not the user's live app.
