@@ -7,6 +7,7 @@
     "test:chart-diagnostics": "node --test chart-diagnostics.test.mjs",
     "test:chart-smoke": "node chart-smoke.mjs",
     "test:sidebar-smoke": "node sidebar-smoke.mjs",
+    "test:radar-history": "node radar-history-smoke.mjs",
     "test:chart-diagnostics:integration": "node chart-diagnostics-integration.mjs"
   },
   "dependencies": {

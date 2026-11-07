@@ -1,4 +1,4 @@
-//! Read-only discovery in the locally recorded answer corpus. No provider calls.
+//! Local answer discovery with immutable saved search snapshots. No provider calls.
 use leptos::form::ActionForm;
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -275,6 +275,133 @@ pub async fn load_corpus(
     Ok((records, total))
 }
 
+pub const HISTORY_PAGE_SIZE: i64 = 20;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RadarSearchSummary {
+    pub id: String,
+    pub domain: String,
+    pub engine: String,
+    pub country: String,
+    pub language: String,
+    pub subdomains: bool,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SavedRadarSearch {
+    pub search: RadarSearchSummary,
+    pub results: RadarResults,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RadarHistoryPage {
+    pub entries: Vec<RadarSearchSummary>,
+    pub has_more: bool,
+}
+
+#[cfg(feature = "ssr")]
+fn history_summary(row: &sqlx::postgres::PgRow) -> Result<RadarSearchSummary, sqlx::Error> {
+    use sqlx::Row;
+    Ok(RadarSearchSummary {
+        id: row.try_get::<uuid::Uuid, _>("id")?.to_string(),
+        domain: row.try_get("domain")?,
+        engine: row.try_get("engine")?,
+        country: row.try_get("country")?,
+        language: row.try_get("language")?,
+        subdomains: row.try_get("subdomains")?,
+        created_at: row
+            .try_get::<chrono::DateTime<chrono::Utc>, _>("created_at")?
+            .to_rfc3339(),
+    })
+}
+
+#[cfg(feature = "ssr")]
+pub async fn save_radar_search(
+    pool: &sqlx::PgPool,
+    results: RadarResults,
+    engine: &str,
+    country: &str,
+    language: &str,
+    subdomains: bool,
+) -> Result<SavedRadarSearch, sqlx::Error> {
+    let snapshot = serde_json::to_string(&results).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
+    let row = sqlx::query("insert into radar_searches (id, domain, engine, country, language, subdomains, result_snapshot) values ($1,$2,$3,$4,$5,$6,$7::jsonb) returning *")
+        .bind(uuid::Uuid::new_v4()).bind(&results.domain).bind(engine).bind(country)
+        .bind(language).bind(subdomains).bind(snapshot).fetch_one(pool).await?;
+    Ok(SavedRadarSearch {
+        search: history_summary(&row)?,
+        results,
+    })
+}
+
+#[cfg(feature = "ssr")]
+pub async fn load_radar_history(
+    pool: &sqlx::PgPool,
+    offset: i64,
+    limit: i64,
+) -> Result<RadarHistoryPage, sqlx::Error> {
+    let limit = limit.clamp(1, 100);
+    let rows = sqlx::query("select id, domain, engine, country, language, subdomains, created_at from radar_searches order by created_at desc, id desc limit $1 offset $2")
+        .bind(limit + 1).bind(offset.max(0)).fetch_all(pool).await?;
+    let has_more = rows.len() > limit as usize;
+    let entries = rows
+        .iter()
+        .take(limit as usize)
+        .map(history_summary)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(RadarHistoryPage { entries, has_more })
+}
+
+#[cfg(feature = "ssr")]
+pub async fn load_radar_search(
+    pool: &sqlx::PgPool,
+    id: &str,
+) -> Result<Option<SavedRadarSearch>, sqlx::Error> {
+    use sqlx::Row;
+    let id = uuid::Uuid::parse_str(id)
+        .map_err(|_| sqlx::Error::Protocol("Invalid saved search ID.".into()))?;
+    let row = sqlx::query(
+        "select *, result_snapshot::text as snapshot from radar_searches where id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    row.map(|row| {
+        let results = serde_json::from_str(&row.try_get::<String, _>("snapshot")?)
+            .map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
+        Ok(SavedRadarSearch {
+            search: history_summary(&row)?,
+            results,
+        })
+    })
+    .transpose()
+}
+
+#[server]
+pub async fn list_radar_history(offset: i64) -> Result<RadarHistoryPage, ServerFnError> {
+    let state = crate::app::ssr::state()?;
+    load_radar_history(&state.pool, offset, HISTORY_PAGE_SIZE)
+        .await
+        .map_err(|e| {
+            tracing::warn!("Radar history: {e}");
+            ServerFnError::new("Saved searches could not be loaded. Please try again.")
+        })
+}
+
+#[server]
+pub async fn get_radar_search(id: String) -> Result<SavedRadarSearch, ServerFnError> {
+    uuid::Uuid::parse_str(&id).map_err(|_| ServerFnError::new("Invalid saved search ID."))?;
+    let state = crate::app::ssr::state()?;
+    load_radar_search(&state.pool, &id)
+        .await
+        .map_err(|e| {
+            tracing::warn!("Radar snapshot: {e}");
+            ServerFnError::new("The saved search could not be loaded. Please try again.")
+        })?
+        .ok_or_else(|| ServerFnError::new("Saved search not found. It may have been removed."))
+}
+
 #[server]
 pub async fn search_radar(
     domain: String,
@@ -282,7 +409,7 @@ pub async fn search_radar(
     country: String,
     language: String,
     subdomains: Option<String>,
-) -> Result<RadarResults, ServerFnError> {
+) -> Result<SavedRadarSearch, ServerFnError> {
     let domain = normalize_host(&domain).map_err(ServerFnError::new)?;
     if !matches!(engine.as_str(), "" | "perplexity" | "google_aio") {
         return Err(ServerFnError::new("Choose a supported engine."));
@@ -301,36 +428,145 @@ pub async fn search_radar(
         tracing::warn!("Radar corpus query failed: {e}");
         ServerFnError::new("The local corpus could not be read. Please try again. No provider was called and no job was queued.")
     })?;
-    Ok(match_corpus(records, total, domain, subdomains.is_some()))
+    let results = match_corpus(records, total, domain, subdomains.is_some());
+    save_radar_search(&state.pool, results, &engine, &country, &language, subdomains.is_some()).await
+        .map_err(|e| { tracing::warn!("Radar save failed: {e}"); ServerFnError::new("The search could not be saved. Please try again. No provider was called and no job was queued.") })
 }
 
 #[component]
 pub fn RadarPage() -> impl IntoView {
     let action = ServerAction::<SearchRadar>::new();
+    // Do not accept input before controlled values are attached during hydration.
+    let ready = RwSignal::new(false);
+    Effect::new(move |_| ready.set(true));
+    let open = ServerAction::<GetRadarSearch>::new();
+    let offset = RwSignal::new(0_i64);
+    let refresh = RwSignal::new(0_u64);
+    let selected = RwSignal::new(None::<Result<SavedRadarSearch, ServerFnError>>);
+    let domain = RwSignal::new(String::new());
+    let engine = RwSignal::new(String::new());
+    let country = RwSignal::new(String::new());
+    let language = RwSignal::new(String::new());
+    let subdomains = RwSignal::new(false);
+    let busy = move || action.pending().get() || open.pending().get();
+    let restore = move |value: Result<SavedRadarSearch, ServerFnError>| {
+        if let Ok(saved) = &value {
+            domain.set(saved.search.domain.clone());
+            engine.set(saved.search.engine.clone());
+            country.set(saved.search.country.clone());
+            language.set(saved.search.language.clone());
+            subdomains.set(saved.search.subdomains);
+        }
+        selected.set(Some(value));
+    };
+    Effect::new(move |_| {
+        if let Some(value) = action.value().get() {
+            restore(value);
+            offset.set(0);
+            refresh.update(|n| *n += 1);
+        }
+    });
+    Effect::new(move |_| {
+        if let Some(value) = open.value().get() {
+            restore(value);
+        }
+    });
+    let history = ServerAction::<ListRadarHistory>::new();
+    Effect::new(move |_| {
+        refresh.get();
+        history.dispatch(ListRadarHistory {
+            offset: offset.get(),
+        });
+    });
+    #[cfg(feature = "hydrate")]
+    {
+        let query = leptos_router::hooks::use_query_map();
+        let navigate = leptos_router::hooks::use_navigate();
+        Effect::new(move |_| {
+            if let Some(id) = query.read().get("saved") {
+                let already_open = selected
+                    .get_untracked()
+                    .and_then(Result::ok)
+                    .is_some_and(|saved| saved.search.id == id);
+                if !already_open {
+                    open.dispatch(GetRadarSearch { id });
+                }
+            }
+        });
+        Effect::new(move |_| {
+            if let Some(Ok(saved)) = action.value().get() {
+                navigate(
+                    &format!("/radar?saved={}", saved.search.id),
+                    leptos_router::NavigateOptions {
+                        replace: true,
+                        ..Default::default()
+                    },
+                );
+            }
+        });
+    }
     view! {
         <section class="hero">
             <h1>"Local corpus Radar"</h1>
             <p class="sub">"Find your domain or a competitor in answers already recorded here."</p>
-            <p class="hint">"Read-only search. No paid API calls, no queued jobs. This is not global coverage, reach, or search volume."</p>
+            <p class="hint">"Local-only search. Successful searches are saved automatically. No paid API calls, no queued jobs. This is not global coverage, reach, or search volume."</p>
         </section>
         <section class="yt-card radar-form">
             <ActionForm action=action>
-                <label>"Domain or HTTP(S) URL"<input name="domain" type="text" required placeholder="example.com" maxlength="4096"/></label>
-                <label><input name="subdomains" type="checkbox" value="1"/>" Include subdomains"</label>
-                <label>"Engine"<select name="engine"><option value="">"All recorded engines"</option><option value="perplexity">"Perplexity"</option><option value="google_aio">"Google AI Overview"</option></select></label>
-                <label>"Country code (optional)"<input name="country" placeholder="us" maxlength="32"/></label>
-                <label>"Language code (optional)"<input name="language" placeholder="en" maxlength="32"/></label>
-                <button type="submit" class="research" disabled=move || action.pending().get()>{move || if action.pending().get() { "Searching local records…" } else { "Search local corpus" }}</button>
+                <label>"Domain or HTTP(S) URL"<input name="domain" disabled=move || !ready.get() prop:value=move || domain.get() on:input=move |ev| domain.set(event_target_value(&ev)) type="text" required placeholder="example.com" maxlength="4096"/></label>
+                <label><input name="subdomains" disabled=move || !ready.get() prop:checked=move || subdomains.get() on:change=move |ev| subdomains.set(event_target_checked(&ev)) type="checkbox" value="1"/>" Include subdomains"</label>
+                <label>"Engine"<select name="engine" disabled=move || !ready.get() prop:value=move || engine.get() on:change=move |ev| engine.set(event_target_value(&ev))><option value="">"All recorded engines"</option><option value="perplexity">"Perplexity"</option><option value="google_aio">"Google AI Overview"</option></select></label>
+                <label>"Country code (optional)"<input name="country" disabled=move || !ready.get() prop:value=move || country.get() on:input=move |ev| country.set(event_target_value(&ev)) placeholder="us" maxlength="32"/></label>
+                <label>"Language code (optional)"<input name="language" disabled=move || !ready.get() prop:value=move || language.get() on:input=move |ev| language.set(event_target_value(&ev)) placeholder="en" maxlength="32"/></label>
+                <button type="submit" class="research" disabled=move || !ready.get() || busy()>{move || if action.pending().get() { "Searching local records…" } else { "Search local corpus" }}</button>
             </ActionForm>
         </section>
         <p class="hint">"Evidence limitation: legacy Perplexity records merge citations, annotations and web_search_results. Recorded sources do not establish a verified citation, endorsement or rank. Google AI Overview stores source domains only, not cited URLs. Text matching finds literal domain names, not brand-name mentions."</p>
-        <div aria-live="polite" aria-busy=move || if action.pending().get() { "true" } else { "false" }>
-            {move || if action.pending().get() {
-                view! { <p class="hint">"Examining the latest local records…"</p> }.into_any()
-            } else { match action.value().get() {
+        <section class="yt-card radar-history" aria-label="Saved Radar searches">
+            <h2>"Saved searches"</h2>
+            <p class="hint">"Latest first. Opening a saved snapshot does not search the corpus or call a provider."</p>
+            <button type="button" class="radar-history-refresh" disabled=move || history.pending().get() on:click=move |_| refresh.update(|n| *n += 1)>"Refresh history"</button>
+            <div aria-live="polite" aria-busy=move || history.pending().get().to_string()>
+            {move || if history.pending().get() || history.value().get().is_none() {
+                view! { <p class="hint">"Loading saved searches…"</p> }.into_any()
+            } else { history.value().get().map(|result| match result {
+                    Err(e) => view! { <p class="error">{e.to_string()}</p> }.into_any(),
+                    Ok(page) => view! {
+                        {page.entries.is_empty().then(|| view! { <p class="empty">"No saved searches on this page. Run a local search to save a snapshot."</p> })}
+                        <ol class="radar-history-list">{page.entries.into_iter().map(|entry| {
+                            let id = entry.id.clone();
+                            let filters = format!("{} · country {} · language {} · {}", if entry.engine.is_empty() { "All engines" } else { &entry.engine }, if entry.country.is_empty() { "any" } else { &entry.country }, if entry.language.is_empty() { "any" } else { &entry.language }, if entry.subdomains { "Including subdomains" } else { "Exact domain" });
+                            view! { <li class="radar-history-item" data-search-id=entry.id>
+                                <strong>{entry.domain}</strong>
+                                <a class="radar-history-open" href=format!("/radar?saved={id}")>"Open saved result"</a>
+                                <time datetime=entry.created_at.clone()>{entry.created_at.clone()}</time><span class="hint">{filters}</span>
+                            </li> }
+                        }).collect_view()}</ol>
+                        <nav class="radar-history-pagination" aria-label="Saved search pages">
+                            <button type="button" class="radar-history-newer" disabled=move || offset.get() == 0 || history.pending().get() on:click=move |_| offset.update(|n| *n = (*n - HISTORY_PAGE_SIZE).max(0))>"Newer searches"</button>
+                            <span>{move || format!("Page {}", offset.get() / HISTORY_PAGE_SIZE + 1)}</span>
+                            <button type="button" class="radar-history-older" disabled=move || !page.has_more || history.pending().get() on:click=move |_| offset.update(|n| *n += HISTORY_PAGE_SIZE)>"Older searches"</button>
+                        </nav>
+                    }.into_any(),
+                }).into_any() }}
+            </div>
+        </section>
+        <div class="radar-result-status" aria-live="polite" aria-busy=move || if busy() { "true" } else { "false" }>
+            {move || if busy() {
+                view! { <p class="hint">{if open.pending().get() { "Loading saved snapshot…" } else { "Examining and saving the latest local records…" }}</p> }.into_any()
+            } else { match selected.get() {
                 None => view! { <p class="empty">"Enter any domain to search the local corpus."</p> }.into_any(),
                 Some(Err(e)) => view! { <p class="error">{e.to_string()}</p> }.into_any(),
-                Some(Ok(r)) => view! { <RadarResultView results=r/> }.into_any(),
+                Some(Ok(saved)) => {
+                    let filters = saved.search.clone();
+                    view! {
+                        <div class="radar-saved radar-saved-result" data-search-id=saved.search.id>
+                            <p>"Saved "<time class="radar-saved-at" datetime=saved.search.created_at.clone()>{saved.search.created_at.clone()}</time>". Immutable local snapshot."</p>
+                            <button type="button" class="radar-rerun" disabled=busy on:click=move |_| { action.dispatch(SearchRadar { domain: filters.domain.clone(), engine: filters.engine.clone(), country: filters.country.clone(), language: filters.language.clone(), subdomains: filters.subdomains.then(|| "1".into()) }); }>"Run again"</button>
+                            <RadarResultView results=saved.results/>
+                        </div>
+                    }.into_any()
+                },
             } }}
         </div>
     }

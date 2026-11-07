@@ -1534,6 +1534,16 @@ main h2 .count { margin-left: 8px; }
 .skip-link { position: fixed; top: 8px; left: 8px; z-index: 100; padding: 10px 16px; background: #fff; color: var(--ink); border-radius: 8px; transform: translateY(-150%); }
 .skip-link:focus { transform: translateY(0); outline: 2px solid var(--accent); }
 .result-inline-nav { max-width: 248px; margin: 24px 0; }
+.radar-history { margin-block: 24px; }
+.radar-history-list { list-style: none; margin: 16px 0; padding: 0; }
+.radar-history-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 12px 0; border-bottom: 1px solid var(--line); }
+.radar-history-list li .hint { flex-basis: 100%; margin: 0; }
+.radar-history time, .radar-saved time { font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.radar-history-pagination { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.radar-history button, .radar-saved button { padding: 8px 12px; border: 1px solid var(--line); border-radius: 7px; background: #fff; color: var(--ink); font: inherit; cursor: pointer; }
+.radar-history button:disabled, .radar-saved button:disabled { opacity: .5; cursor: default; }
+.radar-history button:focus-visible, .radar-saved button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.radar-saved { margin-block: 20px; }
 @media (max-width: 960px) {
   .app-layout { display: block; }
   .app-sidebar { position: relative; width: 100%; height: auto; padding: 16px 20px; overflow: visible; border-right: 0; border-bottom: 1px solid var(--line-soft); }
