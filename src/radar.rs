@@ -506,23 +506,49 @@ pub fn RadarPage() -> impl IntoView {
         });
     }
     view! {
-        <section class="hero">
-            <h1>"Local corpus Radar"</h1>
-            <p class="sub">"Find your domain or a competitor in answers already recorded here."</p>
-            <p class="hint">"Local-only search. Successful searches are saved automatically. No paid API calls, no queued jobs. This is not global coverage, reach, or search volume."</p>
-        </section>
-        <section class="yt-card radar-form">
+        <div class="radar-page">
+        <header class="radar-header">
+            <div><h1>"Radar"</h1>
+            <p>"Find a domain in answers recorded here."</p></div>
+            <span class="radar-local-badge">"Local data"</span>
+        </header>
+        <section class="radar-form" aria-label="Search recorded answers">
             <ActionForm action=action>
-                <label>"Domain or HTTP(S) URL"<input name="domain" disabled=move || !ready.get() prop:value=move || domain.get() on:input=move |ev| domain.set(event_target_value(&ev)) type="text" required placeholder="example.com" maxlength="4096"/></label>
-                <label><input name="subdomains" disabled=move || !ready.get() prop:checked=move || subdomains.get() on:change=move |ev| subdomains.set(event_target_checked(&ev)) type="checkbox" value="1"/>" Include subdomains"</label>
-                <label>"Engine"<select name="engine" disabled=move || !ready.get() prop:value=move || engine.get() on:change=move |ev| engine.set(event_target_value(&ev))><option value="">"All recorded engines"</option><option value="perplexity">"Perplexity"</option><option value="google_aio">"Google AI Overview"</option></select></label>
-                <label>"Country code (optional)"<input name="country" disabled=move || !ready.get() prop:value=move || country.get() on:input=move |ev| country.set(event_target_value(&ev)) placeholder="us" maxlength="32"/></label>
-                <label>"Language code (optional)"<input name="language" disabled=move || !ready.get() prop:value=move || language.get() on:input=move |ev| language.set(event_target_value(&ev)) placeholder="en" maxlength="32"/></label>
+                <label class="radar-domain">"Domain or HTTP(S) URL"<input name="domain" disabled=move || !ready.get() prop:value=move || domain.get() on:input=move |ev| domain.set(event_target_value(&ev)) type="text" required placeholder="example.com" maxlength="4096"/></label>
                 <button type="submit" class="research" disabled=move || !ready.get() || busy()>{move || if action.pending().get() { "Searching local records…" } else { "Search local corpus" }}</button>
+                <label>"Engine"<select name="engine" disabled=move || !ready.get() prop:value=move || engine.get() on:change=move |ev| engine.set(event_target_value(&ev))><option value="">"All recorded engines"</option><option value="perplexity">"Perplexity"</option><option value="google_aio">"Google AI Overview"</option></select></label>
+                <label>"Country code"<input name="country" disabled=move || !ready.get() prop:value=move || country.get() on:input=move |ev| country.set(event_target_value(&ev)) placeholder="us" maxlength="32"/></label>
+                <label>"Language code"<input name="language" disabled=move || !ready.get() prop:value=move || language.get() on:input=move |ev| language.set(event_target_value(&ev)) placeholder="en" maxlength="32"/></label>
+                <label class="radar-subdomains"><input name="subdomains" disabled=move || !ready.get() prop:checked=move || subdomains.get() on:change=move |ev| subdomains.set(event_target_checked(&ev)) type="checkbox" value="1"/>" Include subdomains"</label>
             </ActionForm>
+            <p class="radar-form-note">"Searches are saved automatically. No paid API calls or queued jobs."</p>
         </section>
-        <p class="hint">"Evidence limitation: legacy Perplexity records merge citations, annotations and web_search_results. Recorded sources do not establish a verified citation, endorsement or rank. Google AI Overview stores source domains only, not cited URLs. Text matching finds literal domain names, not brand-name mentions."</p>
-        <section class="yt-card radar-history" aria-label="Saved Radar searches">
+        <details class="radar-scope">
+            <summary>"About this local evidence"</summary>
+            <p>"Local-only search. This is not global coverage, reach, or search volume."</p>
+            <p>"Evidence limitation: legacy Perplexity records merge citations, annotations and web_search_results. Recorded sources do not establish a verified citation, endorsement or rank. Google AI Overview stores source domains only, not cited URLs. Text matching finds literal domain names, not brand-name mentions."</p>
+        </details>
+        <div class="radar-workspace">
+        <div class="radar-result-status" aria-live="polite" aria-busy=move || if busy() { "true" } else { "false" }>
+            {move || if busy() {
+                view! { <p class="hint">{if open.pending().get() { "Loading saved snapshot…" } else { "Examining and saving the latest local records…" }}</p> }.into_any()
+            } else { match selected.get() {
+                None => view! { <div class="radar-empty"><h2>"Find your recorded evidence"</h2><p>"Enter a domain above to find literal mentions and matching sources in your local answers."</p><p class="hint">"Or open a saved search to revisit its snapshot."</p></div> }.into_any(),
+                Some(Err(e)) => view! { <p class="error">{e.to_string()}</p> }.into_any(),
+                Some(Ok(saved)) => {
+                    let filters = saved.search.clone();
+                    view! {
+                        <div class="radar-saved radar-saved-result" data-search-id=saved.search.id>
+                            <header class="radar-result-header"><div><h2>{saved.search.domain.clone()}</h2>
+                            <p>"Saved "<time class="radar-saved-at" datetime=saved.search.created_at.clone()>{readable_date(&saved.search.created_at)}</time><span class="radar-snapshot-label">"Immutable local snapshot"</span></p></div>
+                            <button type="button" class="radar-rerun" disabled=busy on:click=move |_| { action.dispatch(SearchRadar { domain: filters.domain.clone(), engine: filters.engine.clone(), country: filters.country.clone(), language: filters.language.clone(), subdomains: filters.subdomains.then(|| "1".into()) }); }>"Run again"</button></header>
+                            <RadarResultView results=saved.results/>
+                        </div>
+                    }.into_any()
+                },
+            } }}
+        </div>
+        <section class="radar-history" aria-label="Saved Radar searches">
             <h2>"Saved searches"</h2>
             <p class="hint">"Latest first. Opening a saved snapshot does not search the corpus or call a provider."</p>
             <button type="button" class="radar-history-refresh" disabled=move || history.pending().get() on:click=move |_| refresh.update(|n| *n += 1)>"Refresh history"</button>
@@ -536,10 +562,17 @@ pub fn RadarPage() -> impl IntoView {
                         <ol class="radar-history-list">{page.entries.into_iter().map(|entry| {
                             let id = entry.id.clone();
                             let filters = format!("{} · country {} · language {} · {}", if entry.engine.is_empty() { "All engines" } else { &entry.engine }, if entry.country.is_empty() { "any" } else { &entry.country }, if entry.language.is_empty() { "any" } else { &entry.language }, if entry.subdomains { "Including subdomains" } else { "Exact domain" });
-                            view! { <li class="radar-history-item" data-search-id=entry.id>
+                            let active_id = id.clone();
+                            view! { <li class="radar-history-item" class:radar-history-active=move || selected.get().and_then(Result::ok).is_some_and(|saved| saved.search.id == active_id) data-search-id=entry.id>
                                 <strong>{entry.domain}</strong>
+                                <time datetime=entry.created_at.clone()>{readable_date(&entry.created_at)}</time>
+                                <div class="radar-filter-chips" aria-label=filters>
+                                    <span>{engine_label(&entry.engine).to_owned()}</span>
+                                    <span>{if entry.country.is_empty() { "Any country".into() } else { entry.country.to_uppercase() }}</span>
+                                    <span>{if entry.language.is_empty() { "Any language".into() } else { entry.language.to_uppercase() }}</span>
+                                    <span>{if entry.subdomains { "With subdomains" } else { "Exact domain" }}</span>
+                                </div>
                                 <a class="radar-history-open" href=format!("/radar?saved={id}")>"Open saved result"</a>
-                                <time datetime=entry.created_at.clone()>{entry.created_at.clone()}</time><span class="hint">{filters}</span>
                             </li> }
                         }).collect_view()}</ol>
                         <nav class="radar-history-pagination" aria-label="Saved search pages">
@@ -551,24 +584,72 @@ pub fn RadarPage() -> impl IntoView {
                 }).into_any() }}
             </div>
         </section>
-        <div class="radar-result-status" aria-live="polite" aria-busy=move || if busy() { "true" } else { "false" }>
-            {move || if busy() {
-                view! { <p class="hint">{if open.pending().get() { "Loading saved snapshot…" } else { "Examining and saving the latest local records…" }}</p> }.into_any()
-            } else { match selected.get() {
-                None => view! { <p class="empty">"Enter any domain to search the local corpus."</p> }.into_any(),
-                Some(Err(e)) => view! { <p class="error">{e.to_string()}</p> }.into_any(),
-                Some(Ok(saved)) => {
-                    let filters = saved.search.clone();
-                    view! {
-                        <div class="radar-saved radar-saved-result" data-search-id=saved.search.id>
-                            <p>"Saved "<time class="radar-saved-at" datetime=saved.search.created_at.clone()>{saved.search.created_at.clone()}</time>". Immutable local snapshot."</p>
-                            <button type="button" class="radar-rerun" disabled=busy on:click=move |_| { action.dispatch(SearchRadar { domain: filters.domain.clone(), engine: filters.engine.clone(), country: filters.country.clone(), language: filters.language.clone(), subdomains: filters.subdomains.then(|| "1".into()) }); }>"Run again"</button>
-                            <RadarResultView results=saved.results/>
-                        </div>
-                    }.into_any()
-                },
-            } }}
         </div>
+        </div>
+    }
+}
+
+// Stored timestamps are UTC RFC3339 values. Preserve unfamiliar values rather
+// than silently assigning them a timezone or losing evidence precision.
+fn readable_date(value: &str) -> String {
+    let parts = (|| {
+        if !value.is_ascii()
+            || value.len() < 20
+            || !(value.ends_with('Z') || value.ends_with("+00:00"))
+        {
+            return None;
+        }
+        if value.get(4..5)? != "-"
+            || value.get(7..8)? != "-"
+            || value.get(10..11)? != "T"
+            || value.get(13..14)? != ":"
+            || value.get(16..17)? != ":"
+        {
+            return None;
+        }
+        let year = value.get(..4)?.parse::<u32>().ok()?;
+        let month = value.get(5..7)?.parse::<usize>().ok()?;
+        let day = value.get(8..10)?.parse::<u8>().ok()?;
+        let hour = value.get(11..13)?.parse::<u8>().ok()?;
+        let minute = value.get(14..16)?.parse::<u8>().ok()?;
+        let second = value.get(17..19)?.parse::<u8>().ok()?;
+        let months = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        let days = [
+            31,
+            if leap { 29 } else { 28 },
+            31,
+            30,
+            31,
+            30,
+            31,
+            31,
+            30,
+            31,
+            30,
+            31,
+        ];
+        let max_day = *days.get(month.checked_sub(1)?)?;
+        if day == 0 || day > max_day || hour > 23 || minute > 59 || second > 60 {
+            return None;
+        }
+        let name = months.get(month.checked_sub(1)?)?;
+        Some(format!(
+            "{day} {name} {}, {hour:02}:{minute:02} UTC",
+            value.get(..4)?
+        ))
+    })();
+    parts.unwrap_or_else(|| value.to_owned())
+}
+
+fn engine_label(engine: &str) -> &str {
+    match engine {
+        "" => "All engines",
+        "google_aio" => "Google AI Overview",
+        "perplexity" => "Perplexity",
+        other => other,
     }
 }
 
@@ -576,23 +657,35 @@ pub fn RadarPage() -> impl IntoView {
 fn RadarResultView(results: RadarResults) -> impl IntoView {
     let summary = format!("{}: {} records available after engine/country/language filters; {} examined (latest-record cap {}). {} matching records across {} distinct exact prompts. Displaying {} of {} matches (display limit {}).", results.domain, results.total_available, results.examined, CORPUS_LIMIT, results.matching_records, results.distinct_prompts, results.matches.len(), results.matching_records, DISPLAY_LIMIT);
     let dates = match (&results.oldest_examined, &results.newest_examined) {
-        (Some(a), Some(b)) => format!("Examined record dates: {a} through {b} (UTC)."),
+        (Some(a), Some(b)) => format!(
+            "Examined record dates: {} through {}.",
+            readable_date(a),
+            readable_date(b)
+        ),
         _ => "No recorded dates available.".into(),
     };
     view! {
         <section class="radar-results">
-            <h2>"Recorded evidence"</h2><p>{summary}</p><p class="hint">{dates}</p>
+            <dl class="radar-metrics" aria-label="Local search counts">
+                <div><dt>"Matching records"</dt><dd>{results.matching_records}</dd></div>
+                <div><dt>"Exact prompts"</dt><dd>{results.distinct_prompts}</dd></div>
+                <div><dt>"Records reviewed"</dt><dd>{results.examined}</dd></div>
+            </dl>
+            <div class="radar-evidence-heading"><h2>"Recorded evidence"</h2><span>{format!("Showing {} of {} matches", results.matches.len(), results.matching_records)}</span></div>
+            <details class="radar-method"><summary>"Coverage, counting and timestamps"</summary><p>{summary}</p><p class="hint">{dates}</p>
             <p class="hint">"Repeated runs and brief snapshots count as separate records. Distinct prompts use exact text, not deduplicated intent. Dates below are record creation timestamps, not independently verified capture times."</p>
             {(results.total_available > results.examined).then(|| view! { <p class="hint">"Older records were not examined. Matching counts apply only to the examined subset."</p> })}
+            </details>
             {(results.total_available == 0).then(|| view! { <p class="empty">"No local answer records are available for these filters. Radar does not collect new answers."</p> })}
             {(results.total_available > 0 && results.matching_records == 0).then(|| view! { <p class="empty">"No matching domain was found in the examined records. This does not prove absence from other answers or older records."</p> })}
             {results.matches.into_iter().map(|m| {
                 let label = match (m.mentioned, m.recorded_source) { (true, true) => "Mentioned in text + present in recorded sources", (true, false) => "Mentioned in text only", _ => "Present in recorded sources only" };
                 view! {
-                    <article class="yt-card radar-record">
-                        <h3>{m.record.prompt}</h3><p class="badge">{label}</p>
-                        <p class="hint">{format!("{} · language {} · country {} · {} UTC", if m.record.engine == "google_aio" { "Google AI Overview" } else { "Perplexity" }, m.record.language, m.record.country, m.record.recorded_at)}</p>
-                        <p class="hint">{m.record.timestamp_basis}</p>
+                    <article class="radar-record">
+                        <h3>{m.record.prompt}</h3>
+                        <div class="radar-record-meta"><span>{engine_label(&m.record.engine).to_owned()}</span><span>{format!("{} / {}", m.record.country.to_uppercase(), m.record.language.to_uppercase())}</span><time datetime=m.record.recorded_at.clone()>{readable_date(&m.record.recorded_at)}</time></div>
+                        <p class="radar-evidence-label">{label}</p>
+                        <details class="radar-provenance"><summary>"Timestamp provenance"</summary><p>{m.record.timestamp_basis}</p></details>
                         {m.record.internal_link.map(|href| view! { <a href=href>"Open original search / brief"</a> })}
                         <details class="radar-original">
                             <summary>"Original recorded answer"</summary>
@@ -612,6 +705,49 @@ fn RadarResultView(results: RadarResults) -> impl IntoView {
 #[cfg(all(test, feature = "ssr"))]
 mod rendering_tests {
     use super::*;
+
+    #[test]
+    fn page_places_results_before_history_and_keeps_search_controls() {
+        let html = Owner::new().with(|| view! { <RadarPage/> }.to_html());
+        assert!(html.contains("class=\"radar-page\""));
+        assert!(
+            html.find("radar-result-status").unwrap()
+                < html.find("class=\"radar-history\"").unwrap()
+        );
+        for name in ["domain", "engine", "country", "language", "subdomains"] {
+            assert!(html.contains(&format!("name=\"{name}\"")));
+        }
+        assert!(html.contains("Search local corpus"));
+        assert!(html.contains("Refresh history"));
+        assert!(html.contains("About this local evidence"));
+        assert!(html.contains("not global coverage, reach, or search volume"));
+        assert!(html.contains("do not establish a verified citation"));
+    }
+
+    #[test]
+    fn dates_are_readable_and_unknown_formats_are_preserved() {
+        assert_eq!(
+            readable_date("2026-11-06T06:00:00.000000Z"),
+            "6 Nov 2026, 06:00 UTC"
+        );
+        assert_eq!(
+            readable_date("2026-01-02T03:04:05+00:00"),
+            "2 Jan 2026, 03:04 UTC"
+        );
+        for value in [
+            "",
+            "unknown",
+            "2026-00-06T06:00:00Z",
+            "2026-13-06T06:00:00Z",
+            "2026-02-30T06:00:00Z",
+            "2026-11-06T25:00:00Z",
+            "2026/11/06T06:00:00Z",
+            "2026-11-06T06:00:00+02:00",
+            "éééééééééééééééé",
+        ] {
+            assert_eq!(readable_date(value), value);
+        }
+    }
 
     #[test]
     fn original_answer_is_escaped_and_unsafe_sources_are_not_linked() {
@@ -636,5 +772,11 @@ mod rendering_tests {
         assert!(html.contains("Mentioned in text + present in recorded sources"));
         assert!(html.contains("<details class=\"radar-original\">"));
         assert!(!html.contains("<details open"));
+        assert!(html.contains("6 Nov 2026, 06:00 UTC"));
+        assert!(html.contains("datetime=\"2026-11-06T06:00:00.000000Z\""));
+        assert!(html.contains("Records reviewed"));
+        assert!(html.contains("Coverage, counting and timestamps"));
+        assert!(html.contains("display limit 100"));
+        assert!(html.contains("latest-record cap 5000"));
     }
 }
