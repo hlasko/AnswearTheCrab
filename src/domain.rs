@@ -1512,13 +1512,19 @@ impl TrackedPage {
             return "Not checked yet.".into();
         };
         let cited = matches!(last.cited, Some(true));
+        // "Yet" is only true for a page that never ranked; one that fell out
+        // of the top 100 needs saying so.
+        let was_ranked = self.checks.iter().skip(1).any(|c| c.best_rank.is_some());
         match (last.best_rank, cited) {
-            (None, _) => "Not in the top 100 for any tracked phrase yet.".into(),
+            (None, true) if was_ranked => "Dropped out of the top 100, but the assistant still cites it.".into(),
+            (None, false) if was_ranked => "Dropped out of the top 100 for every tracked phrase.".into(),
+            (None, true) => "Not in the top 100 yet, but the assistant already cites it.".into(),
+            (None, false) => "Not in the top 100 for any tracked phrase yet.".into(),
             (Some(r), true) if r <= 10 => {
                 format!("On page one (best position {r}) and cited by the assistant.")
             }
             (Some(r), false) if r <= 10 => format!(
-                "On page one (best position {r}) but the assistant does not cite it.                  This is the AEO gap: found, not quoted."
+                "On page one (best position {r}) but the assistant does not cite it. This is the AEO gap: found, not quoted."
             ),
             (Some(r), true) => format!("Position {r}, and cited by the assistant despite that."),
             (Some(r), false) => format!("Position {r}. Ranking comes first here."),

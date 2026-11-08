@@ -2608,7 +2608,7 @@ fn HomePage() -> impl IntoView {
                                         <A href=format!("/search/{}", s.id)>
                                             <span class="kw">{s.keyword.clone()}</span>
                                             <span class="locale">
-                                                {format!("{} | {}",
+                                                {format!("{} / {}",
                                                          s.country.to_uppercase(),
                                                          s.language.to_uppercase())}
                                             </span>
@@ -2743,7 +2743,6 @@ fn ResultView(result: SearchResult) -> impl IntoView {
                     <a class="csv" href=csv_href download>"Export CSV"</a>
                     <RerunButton id=s.id.clone()/>
                     <WatchToggle id=s.id.clone()/>
-                    <BriefBar id=s.id.clone() market=format!("{}-{}", s.language, s.country)/>
                 </div>
             </div>
             {s.error.clone().map(|e| view! { <p class="error">{e}</p> })}
@@ -2768,7 +2767,7 @@ fn ResultView(result: SearchResult) -> impl IntoView {
             <div class="filter-bar">
                 <input
                     type="search"
-                    placeholder="Filter suggestions..."
+                    placeholder="Filter suggestions"
                     aria-label="Filter suggestions"
                     on:input=move |ev| filter.set(event_target_value(&ev))
                     prop:value=move || filter.get()
@@ -2783,18 +2782,25 @@ fn ResultView(result: SearchResult) -> impl IntoView {
             </div>
         })}
 
-        // Where to start reads like the lines of an invoice, with the AI
-        // reading and the run's history beside it as notes and an audit log.
+        // Where to start is one card: the ticked topics end in what they add
+        // up to and the one orange action on them. The AI reading sits beside
+        // it as plain prose. With too few phrases to rank, the action stands
+        // on its own so ticks in the wheels below can still be briefed.
         <div class="start-grid">
             <div class="start-main">
                 {
                     let seed = s.keyword.clone();
                     let market = format!("{}-{}", s.language, s.country);
+                    let id = s.id.clone();
                     move || {
                         let list = filtered.get();
-                        (list.len() > 10).then(|| view! {
-                            <Priorities seed=seed.clone() items=list market=market.clone()/>
-                        })
+                        if list.len() > 10 {
+                            view! {
+                                <Priorities seed=seed.clone() items=list market=market.clone() search_id=id.clone()/>
+                            }.into_any()
+                        } else {
+                            view! { <BriefBar id=id.clone() market=market.clone()/> }.into_any()
+                        }
                     }
                 }
             </div>
@@ -2803,7 +2809,6 @@ fn ResultView(result: SearchResult) -> impl IntoView {
                     <h3 class="side-label">"AI reading"</h3>
                     <Summarise kind="priorities" search_id=s.id.clone()/>
                 </div>
-                <RunLog search=s.clone()/>
             </aside>
         </div>
 
@@ -3021,13 +3026,10 @@ fn Sparkline(values: Vec<i64>) -> impl IntoView {
     // Colour by direction of the last quarter against the one before it.
     let recent: i64 = values.iter().rev().take(3).sum();
     let before: i64 = values.iter().rev().skip(3).take(3).sum();
-    let stroke = if recent > before * 11 / 10 {
-        "#12b76a"
-    } else if recent * 11 / 10 < before {
-        "#ef4444"
-    } else {
-        "#94a3b8"
-    };
+    // One neutral ink: the figure beside the line says which way it went,
+    // so a column of red and green lines is noise, not information.
+    let _ = (recent, before);
+    let stroke = "#b4b4b8";
     view! {
         <svg class="spark" viewBox=format!("0 0 {w} {h}") width=w height=h aria-hidden="true">
             <polyline points=points fill="none" stroke=stroke stroke-width="1.5"
@@ -3242,7 +3244,7 @@ fn IntentBreakdown(
             })}
 
             <div class="table-bar">
-                <input type="search" class="domain-input" placeholder="Filter phrases..."
+                <input type="search" class="domain-input" placeholder="Filter phrases"
                        aria-label="Filter phrases"
                        on:input=move |ev| { limit.set(25); query.set(event_target_value(&ev)) }
                        prop:value=move || query.get()/>
@@ -3398,7 +3400,7 @@ fn IntentBreakdown(
                                             Some(t) if t <= -20 => "trend down",
                                             _ => "trend",
                                         };
-                                        let label = t.map(|t| format!("{}{t}%", if t > 0 { "+" } else { "" }));
+                                        let label = t.map(|t| format!("{}{}%", if t > 0 { "+" } else { "" }, group_thousands(t as i64)));
                                         view! {
                                             <td class="num trend-cell">
                                                 <Sparkline values=monthly/>
@@ -3536,7 +3538,7 @@ fn Watches() -> impl IntoView {
                                             <A href=h>
                                                 <span class="kw">{w.keyword.clone()}</span>
                                                 <span class="locale">
-                                                    {format!("{} | {}", w.country.to_uppercase(), w.language.to_uppercase())}
+                                                    {format!("{} / {}", w.country.to_uppercase(), w.language.to_uppercase())}
                                                 </span>
                                                 <span class="source-badge">{Source::parse(&w.source).label()}</span>
                                                 {(moved > 0).then(|| view! {
@@ -4390,12 +4392,15 @@ fn BriefsPage() -> impl IntoView {
                                             <span class=if cited { "cite cite-yes" }
                                                         else if has_ai { "cite cite-no" }
                                                         else { "cite cite-none" }>
-                                                {if cited { "cited" } else if has_ai { "not cited" } else { "no AI answer" }}
+                                                {if cited { "[cited]" } else if has_ai { "not cited" } else { "no AI answer" }}
                                             </span>
                                         })}
-                                        <span class=format!("badge badge-{}", b.status)>{b.status.clone()}</span>
+                                        // Done is the normal state; only say something when it is not.
+                                        {(b.status != "done").then(|| view! {
+                                            <span class=format!("badge badge-{}", b.status)>{b.status.clone()}</span>
+                                        })}
                                         <span class="count">
-                                            {format!("{} / {}", b.language.to_uppercase(), b.country.to_uppercase())}
+                                            {format!("{} / {}", b.country.to_uppercase(), b.language.to_uppercase())}
                                         </span>
                                     </A>
                                 </li>
@@ -4490,11 +4495,16 @@ fn GapPage() -> impl IntoView {
                                 <p class="hint">
                                     {format!("Top {n} shown, {} searches a month between them. {}",
                                              format_volume(sum), g.created_at)}
-                                    " "
-                                    <button class="cluster-toggle" on:click={
+                                    {
                                         let id = id.clone();
-                                        move |_| show.update(|s| *s = Some(id.clone()))
-                                    }>{move || if is_open() { "" } else { "show" }}</button>
+                                        move || (!is_open()).then(|| {
+                                            let id = id.clone();
+                                            view! {
+                                                " "
+                                                <button class="cluster-toggle" on:click=move |_| show.update(|s| *s = Some(id.clone()))>"show"</button>
+                                            }
+                                        })
+                                    }
                                 </p>
                                 {move || is_open().then(|| view! {
                                     <table class="intent-table">
@@ -5035,7 +5045,7 @@ fn Summarise(kind: &'static str, #[prop(optional)] search_id: Option<String>) ->
     }
 }
 
-/// Published pages and whether the work paid off./// Published pages and whether the work paid off.
+/// Published pages and whether the work paid off.
 ///
 /// The app stops at the draft; this is what happens after. A page, the
 /// phrases it was written for, its position, and whether the assistant
@@ -5057,130 +5067,204 @@ fn PagesPage() -> impl IntoView {
     );
 
     view! {
-        <section class="hero">
-            <h1>"Published pages" <Summarise kind="pages"/></h1>
+        <section class="tp-hero">
+            <h1>"Published pages"</h1>
             <p class="sub">
-                "Everything else here happens before publication. This is after: where a page \
-                 sits for the phrases it was written for, and whether the assistant cites it. \
-                 Checked weekly, or on demand. About $0.02 a check."
+                "Where a published page ranks for the phrases it was written for, and whether \
+                 the assistant cites it. Checked weekly or on demand, about $0.02 a check."
             </p>
         </section>
 
-        <ActionForm action=track attr:class="youtube-compare-form">
-            <input type="text" name="url" class="domain-input" style="max-width:480px"
-                   placeholder="https://yoursite.pl/the-article" autocomplete="off"/>
-            <input type="text" name="topic" class="domain-input" style="max-width:480px"
-                   placeholder="the topic it was written for" autocomplete="off"/>
-            <textarea name="phrases" rows="3" class="topics-input"
-                      placeholder="phrases to check, one per line (optional; the topic is used if empty)"></textarea>
-            <div class="yt-anchor">
-                <select name="market" class="sort-select" aria-label="Market">
-                    {MARKETS.iter().map(|m| view! {
-                        <option value=format!("{}-{}", m.language, m.country)
-                                selected=m.country == "pl">{m.label}</option>
-                    }).collect_view()}
-                </select>
-                <button type="submit" class="brief-submit" disabled=move || track.pending().get()>
-                    {move || if track.pending().get() { "Adding..." } else { "Track this page" }}
-                </button>
-            </div>
-        </ActionForm>
-        {move || track.value().get().and_then(|r| r.err()).map(|e| view! {
-            <p class="error">{e.to_string()}</p>
-        })}
-
-        <Transition fallback=|| ()>
-            {move || pages.get().and_then(|r| r.ok()).map(|list| {
-                if list.is_empty() {
-                    return view! {
-                        <p class="empty">"No pages tracked yet. Add one after you publish."</p>
-                    }.into_any();
-                }
-                view! {
-                    {list.into_iter().map(|p| {
-                        let verdict = p.verdict();
-                        let movement = p.movement();
-                        let id = p.id.clone();
-                        let id_for_toggle = p.id.clone();
-                        let latest = p.latest().cloned();
-                        let history: Vec<(String, Option<i32>, Option<bool>)> = p.checks.iter()
-                            .map(|c| (c.checked_at.clone(), c.best_rank, c.cited))
-                            .collect();
-                        view! {
-                            <section class="brief-block gap-run" class:off=!p.enabled>
-                                <h2>
-                                    <a href=p.url.clone() target="_blank" rel="noreferrer">{p.topic.clone()}</a>
-                                    <span class="count">{format!(" {} / {}", p.country.to_uppercase(), p.language.to_uppercase())}</span>
-                                </h2>
-                                <p class="advice-headline">
-                                    {verdict}
-                                    {movement.filter(|m| *m != 0).map(|m| {
-                                        let better = m < 0;
-                                        view! {
-                                            <span class=if better { "trend up" } else { "trend down" }>
-                                                {format!(" {}{} since last check", if better { "" } else { "+" }, m)}
-                                            </span>
-                                        }
-                                    })}
-                                </p>
-                                <p class="hint gap-url">{p.url.clone()}</p>
-                                {latest.map(|c| view! {
-                                    <table class="intent-table">
-                                        <thead><tr><th>"Phrase"</th><th class="num">"Position"</th></tr></thead>
-                                        <tbody>
-                                            {c.ranks.into_iter().map(|r| view! {
-                                                <tr>
-                                                    <td>{r.phrase}</td>
-                                                    <td class="num">
-                                                        {match r.rank {
-                                                            Some(v) => view! { <span class=if v <= 10 { "comp comp-low" } else { "comp" }>{format!("#{v}")}</span> }.into_any(),
-                                                            None => view! { <span class="comp">"not in top 100"</span> }.into_any(),
-                                                        }}
-                                                    </td>
-                                                </tr>
-                                            }).collect_view()}
-                                        </tbody>
-                                    </table>
-                                })}
-                                {(history.len() > 1).then(|| view! {
-                                    <div class="ai-history">
-                                        <span class="hint">"History:"</span>
-                                        {history.into_iter().rev().map(|(when, rank, cited)| view! {
-                                            <span class="ai-point" class:zero=rank.is_none() title=when>
-                                                {match rank {
-                                                    Some(r) => format!("#{r}"),
-                                                    None => "-".to_string(),
-                                                }}
-                                                {matches!(cited, Some(true)).then(|| " ★")}
-                                            </span>
-                                        }).collect_view()}
-                                        <span class="hint">"★ = cited by the assistant"</span>
-                                    </div>
-                                })}
-                                <div class="yt-anchor">
-                                    <ActionForm action=check attr:class="youtube-form">
-                                        <input type="hidden" name="page_id" value=id/>
-                                        <button type="submit" class="brief-submit" disabled=move || check.pending().get()>
-                                            {move || if check.pending().get() { "Checking..." } else { "Check now" }}
-                                        </button>
-                                    </ActionForm>
-                                    <ActionForm action=toggle attr:class="watch-form">
-                                        <input type="hidden" name="page_id" value=id_for_toggle/>
-                                        <button type="submit" class="watch" class:on=p.enabled>
-                                            <span class="watch-dot"></span>
-                                            {if p.enabled { "Checked weekly" } else { "Paused" }}
-                                        </button>
-                                    </ActionForm>
-                                </div>
-                            </section>
+        <div class="tp-grid">
+            <div class="tp-main">
+                <Transition fallback=|| ()>
+                    {move || pages.get().and_then(|r| r.ok()).map(|list| {
+                        if list.is_empty() {
+                            return view! {
+                                <p class="tp-empty">"No pages tracked yet. Add one after you publish."</p>
+                            }.into_any();
                         }
-                    }).collect_view()}
-                }.into_any()
+                        list.into_iter().map(|p| view! {
+                            <PageCard page=p check=check toggle=toggle/>
+                        }).collect_view().into_any()
+                    })}
+                </Transition>
+                {move || check.value().get().and_then(|r| r.err()).map(|e| view! {
+                    <p class="error">{e.to_string()}</p>
+                })}
+
+                <ActionForm action=track attr:class="tp-add">
+                    <h2>"Track a page"</h2>
+                    <div class="tp-add-row">
+                        <label class="tp-field tp-field-url">
+                            <span>"Page URL"</span>
+                            <input type="url" name="url" placeholder="https://yoursite.pl/the-article"
+                                   autocomplete="off" required/>
+                        </label>
+                        <label class="tp-field">
+                            <span>"Topic it was written for"</span>
+                            <input type="text" name="topic" placeholder="kredyt hipoteczny"
+                                   autocomplete="off" required/>
+                        </label>
+                    </div>
+                    <label class="tp-field">
+                        <span>"Phrases to check " <small>"one per line, optional: the topic is used if empty"</small></span>
+                        <textarea name="phrases" rows="2" placeholder="ranking kredytów hipotecznych"></textarea>
+                    </label>
+                    <div class="tp-add-foot">
+                        <label class="tp-field tp-field-inline">
+                            <span>"Market"</span>
+                            <select name="market" aria-label="Market">
+                                {MARKETS.iter().map(|m| view! {
+                                    <option value=format!("{}-{}", m.language, m.country)
+                                            selected=m.country == "pl">{m.label}</option>
+                                }).collect_view()}
+                            </select>
+                        </label>
+                        <button type="submit" class="brief-submit" disabled=move || track.pending().get()>
+                            {move || if track.pending().get() { "Adding..." } else { "Track this page" }}
+                        </button>
+                    </div>
+                    {move || track.value().get().and_then(|r| r.err()).map(|e| view! {
+                        <p class="error">{e.to_string()}</p>
+                    })}
+                </ActionForm>
+            </div>
+            <aside class="start-side tp-side">
+                <div class="side-block">
+                    <h3 class="side-label">"AI reading"</h3>
+                    <Summarise kind="pages"/>
+                </div>
+            </aside>
+        </div>
+    }
+}
+
+/// One tracked page: what it is, a sentence on where it stands, the numbers
+/// that sentence rests on, each phrase's position, and the checks over time.
+#[component]
+fn PageCard(
+    page: TrackedPage,
+    check: ServerAction<CheckTrackedPage>,
+    toggle: ServerAction<UntrackPage>,
+) -> impl IntoView {
+    let p = page;
+    let verdict = p.verdict();
+    let movement = p.movement().filter(|m| *m != 0);
+    let latest = p.latest().cloned();
+    let best = latest.as_ref().and_then(|c| c.best_rank);
+    let cited = latest.as_ref().and_then(|c| c.cited);
+    let checked = latest.as_ref().map(|c| c.checked_at.clone()).unwrap_or_else(|| "never".into());
+    let good = best.is_some_and(|r| r <= 10) || matches!(cited, Some(true)) && best.is_some();
+    let lost = best.is_none() && p.checks.iter().skip(1).any(|c| c.best_rank.is_some());
+    // Oldest first, so the strip reads left to right.
+    let history: Vec<PageCheck> = p.checks.iter().rev().cloned().collect();
+    let host = p.url
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_start_matches("www.")
+        .trim_end_matches('/')
+        .to_string();
+    let id = p.id.clone();
+    let id_for_toggle = p.id.clone();
+
+    view! {
+        <article class="tp-card" class:off=!p.enabled>
+            <header class="tp-head">
+                <div class="tp-title">
+                    <div class="tp-name">
+                        <h2>{p.topic.clone()}</h2>
+                        <span class="tp-market">{format!("{} / {}", p.country.to_uppercase(), p.language.to_uppercase())}</span>
+                    </div>
+                    <a class="tp-url" href=p.url.clone() target="_blank" rel="noreferrer">{host}" ↗"</a>
+                </div>
+                <div class="tp-actions">
+                    <ActionForm action=toggle attr:class="watch-form">
+                        <input type="hidden" name="page_id" value=id_for_toggle/>
+                        <button type="submit" class="watch" class:on=p.enabled
+                                title=if p.enabled { "Click to pause the weekly check" } else { "Click to check weekly again" }>
+                            <span class="watch-dot"></span>
+                            {if p.enabled { "Weekly" } else { "Paused" }}
+                        </button>
+                    </ActionForm>
+                    <ActionForm action=check attr:class="youtube-form">
+                        <input type="hidden" name="page_id" value=id/>
+                        <button type="submit" class="tp-btn" disabled=move || check.pending().get()>
+                            {move || if check.pending().get() { "Checking..." } else { "Check now" }}
+                        </button>
+                    </ActionForm>
+                </div>
+            </header>
+
+            <p class="tp-verdict" class:good=good class:lost=lost>{verdict}</p>
+
+            <div class="tp-stats">
+                <div class="tp-stat">
+                    <span>"Best position"</span>
+                    <b>
+                        {best.map(|r| format!("#{r}")).unwrap_or_else(|| "–".into())}
+                        {movement.map(|m| {
+                            let better = m < 0;
+                            view! {
+                                <small class=if better { "trend up" } else { "trend down" }>
+                                    {if better { format!("▲ {}", -m) } else { format!("▼ {m}") }}
+                                </small>
+                            }
+                        })}
+                    </b>
+                    <small>{if best.is_some() { "of the top 100" } else { "not in the top 100" }}</small>
+                </div>
+                <div class="tp-stat">
+                    <span>"Cited by the assistant"</span>
+                    <b class:yes=matches!(cited, Some(true))>
+                        {match cited { Some(true) => "Yes", Some(false) => "No", None => "–" }}
+                    </b>
+                    <small>"Perplexity"</small>
+                </div>
+                <div class="tp-stat">
+                    <span>"Last checked"</span>
+                    <b class="tp-stat-text">{checked}</b>
+                    <small>{format!("{} checks so far", p.checks.len())}</small>
+                </div>
+            </div>
+
+            {latest.map(|c| view! {
+                <div class="tp-section">
+                    <h3>"Phrases"</h3>
+                    <ul class="tp-phrases">
+                        {c.ranks.into_iter().map(|r| view! {
+                            <li>
+                                <span>{r.phrase}</span>
+                                {match r.rank {
+                                    Some(v) => view! { <b class:top=v <= 10>{format!("#{v}")}</b> }.into_any(),
+                                    None => view! { <em>"not in top 100"</em> }.into_any(),
+                                }}
+                            </li>
+                        }).collect_view()}
+                    </ul>
+                </div>
             })}
-        </Transition>
-        {move || check.value().get().and_then(|r| r.err()).map(|e| view! {
-            <p class="error">{e.to_string()}</p>
-        })}
+
+            {(history.len() > 1).then(|| view! {
+                <div class="tp-section">
+                    <h3>"History" <small>"best position at each check, oldest first"</small></h3>
+                    <ol class="tp-history">
+                        {history.into_iter().map(|c| {
+                            let ranked = c.best_rank.is_some();
+                            view! {
+                                <li class:miss=!ranked title=c.checked_at.clone()>
+                                    <b>{c.best_rank.map(|r| format!("#{r}")).unwrap_or_else(|| "–".into())}</b>
+                                    <span class="tp-cited" class:on=matches!(c.cited, Some(true))>
+                                        {if matches!(c.cited, Some(true)) { "[cited]" } else { "not cited" }}
+                                    </span>
+                                    <small>{c.checked_at.clone()}</small>
+                                </li>
+                            }
+                        }).collect_view()}
+                    </ol>
+                </div>
+            })}
+        </article>
     }
 }
 
@@ -5193,11 +5277,11 @@ fn PagesPage() -> impl IntoView {
 /// judgement, which is why the reason is spelled out rather than hidden
 /// behind a score out of a hundred.
 #[component]
-fn Priorities(seed: String, items: Vec<Suggestion>, market: String) -> impl IntoView {
+fn Priorities(seed: String, items: Vec<Suggestion>, market: String, search_id: String) -> impl IntoView {
     let clusters = crate::aeo::cluster(&seed, &items);
     let ranked = crate::aeo::rank(&clusters);
     if ranked.len() < 2 {
-        return ().into_any();
+        return view! { <BriefBar id=search_id market=market/> }.into_any();
     }
     let show_all = RwSignal::new(false);
     const PREVIEW: usize = 8;
@@ -5240,110 +5324,77 @@ fn Priorities(seed: String, items: Vec<Suggestion>, market: String) -> impl Into
 
     view! {
         <section class="priorities" id="start">
-            <h2>"Where to start" <span class="count">{format!("{n} topics")}</span></h2>
-            <p class="hint">
-                "Ordered by how much of this run's demand a topic carries, how contested it \
-                 is, how often it is asked as a question, and which way it is moving. Tick a \
-                 topic to brief it."
-            </p>
-            <div class="lines">
-                {ranked.into_iter().enumerate().map(|(i, p)| {
-                    let hidden = move || i >= PREVIEW && !show_all.get();
-                    let fmt = p.format.label();
-                    let comp = p.competition.map(|c| view! {
-                        <span class=if c <= 30 { "comp-low" } else { "" }>{format!("Bidding {c}/100")}</span>
-                    });
-                    let asked = (p.asked > 0).then(|| view! { <span>{format!("{} asked", format_volume(p.asked))}</span> });
-                    let trend = p.trend.filter(|t| t.abs() >= 20).map(|t| view! {
-                        <span>{if t > 0 { format!("Up {t}% YoY") } else { format!("Down {}% YoY", -t) }}</span>
-                    });
-                    view! {
-                        <label class="line" class:hidden-item=hidden>
-                            <input type="checkbox" class="pick" value=p.topic.clone()
-                                   aria-label="pick this topic for a content brief"
-                                   on:change=move |ev| {
-                                       let on = event_target_checked(&ev);
-                                       picked.update(|v| v[i] = on);
-                                   }/>
-                            <span class="line-main">
-                                <span class="line-name">{p.topic.clone()}</span>
-                                <span class="line-meta">
-                                    <span>{fmt}</span>
-                                    {comp}
-                                    {asked}
-                                    {trend}
+            <div class="start-card">
+                <div class="start-head">
+                    <h2>"Where to start"</h2>
+                    <span class="count" title="Ordered by how much of this run's demand a topic carries, \
+                        how contested it is, how often it is asked as a question, and which way it is \
+                        moving. Tick a topic to brief it.">
+                        {format!("{n} topics, by opportunity")}
+                    </span>
+                </div>
+                <div class="lines">
+                    {ranked.into_iter().enumerate().map(|(i, p)| {
+                        let hidden = move || i >= PREVIEW && !show_all.get();
+                        let fmt = p.format.label();
+                        // One signal per line, the strongest: rising, asked, then bidding.
+                        let rising = p.trend.filter(|t| *t >= 20);
+                        let falling = p.trend.filter(|t| *t <= -20);
+                        let signal = if let Some(t) = rising {
+                            Some(view! { <span class="up">{format!("+{}% YoY", group_thousands(t as i64))}</span> }.into_any())
+                        } else if p.asked > 0 {
+                            Some(view! { <span>{format!("{} asked", format_volume(p.asked))}</span> }.into_any())
+                        } else if let Some(c) = p.competition {
+                            Some(view! { <span>{format!("Bidding {c}/100")}</span> }.into_any())
+                        } else {
+                            falling.map(|t| view! { <span>{format!("{}% YoY", group_thousands(t as i64))}</span> }.into_any())
+                        };
+                        view! {
+                            <label class="line" class:hidden-item=hidden title=p.why.clone()>
+                                <input type="checkbox" class="pick" value=p.topic.clone()
+                                       aria-label="pick this topic for a content brief"
+                                       on:change=move |ev| {
+                                           let on = event_target_checked(&ev);
+                                           picked.update(|v| v[i] = on);
+                                       }/>
+                                <span class="line-main">
+                                    <span class="line-name">{p.topic.clone()}</span>
+                                    <span class="line-meta">
+                                        <span>{fmt}</span>
+                                        {signal}
+                                    </span>
                                 </span>
-                                <span class="line-why">{p.why.clone()}</span>
-                            </span>
-                            <span class="line-vol">
-                                <b>{format_volume(p.volume)}</b>
-                                <span>" / mo"</span>
-                            </span>
-                        </label>
-                    }
-                }).collect_view()}
-            </div>
-            {(n > PREVIEW).then(|| view! {
-                <button type="button" class="expand" on:click=move |_| show_all.update(|s| *s = !*s)>
-                    {move || if show_all.get() { "Show fewer".to_string() }
-                             else { format!("+{} more topics", n - PREVIEW) }}
-                </button>
-            })}
-            <div class="line-sum">
-                <div><span>"Topics picked"</span><span>{move || format!("{} of {n}", picked_n())}</span></div>
-                <div><span>"Paid competition"</span><span>{bidding}</span></div>
-                <div class="line-total">
-                    <span>"Demand covered"</span>
-                    <span>{move || if picked_n() == 0 { "–".to_string() } else { format!("{} / mo", format_volume(demand())) }}</span>
+                                <span class="line-vol"><b>{format_volume(p.volume)}</b></span>
+                            </label>
+                        }
+                    }).collect_view()}
+                </div>
+                {(n > PREVIEW).then(|| view! {
+                    <button type="button" class="expand" on:click=move |_| show_all.update(|s| *s = !*s)>
+                        {move || if show_all.get() { "Show fewer".to_string() }
+                                 else { format!("+{} more topics", n - PREVIEW) }}
+                    </button>
+                })}
+                <div class="start-foot">
+                    <div class="start-total">
+                        {move || if picked_n() == 0 {
+                            view! { <span class="start-empty">"Tick topics to brief them"</span> }.into_any()
+                        } else {
+                            view! {
+                                <b>{format_volume(demand())}</b>
+                                <span>{format!("searches a month · {} of {n} topics · bidding {}", picked_n(), bidding())}</span>
+                            }.into_any()
+                        }}
+                    </div>
+                    <BriefBar id=search_id market=market/>
                 </div>
             </div>
-            <p class="hint">{format!("Market {}.", market.to_uppercase())}</p>
         </section>
     }
     .into_any()
 }
 
-/// The run's history as a short audit log, from what the search records.
-#[component]
-fn RunLog(search: SearchSummary) -> impl IntoView {
-    let finished = match search.status.as_str() {
-        "done" => format!("Run finished, {} suggestions", search.suggestion_count),
-        "failed" => "Run failed".to_string(),
-        _ => "Run in progress".to_string(),
-    };
-    let fetched = format!(
-        "Fetched {}, {} / {}",
-        Source::parse(&search.source).label(),
-        search.language.to_uppercase(),
-        search.country.to_uppercase()
-    );
-    let date = search
-        .created_at
-        .get(..10)
-        .unwrap_or(&search.created_at)
-        .to_string();
-    view! {
-        <div class="side-block">
-            <h3 class="side-label">"Run log"</h3>
-            <ol class="run-log">
-                <li data-kind=search.status.clone()>
-                    <span class="run-dot">{if search.status == "done" { "✓" } else { "•" }}</span>
-                    <span><b>{finished}</b><small>{format!("{} · {}", search.provider, search.age)}</small></span>
-                </li>
-                <li>
-                    <span class="run-dot">"↓"</span>
-                    <span><b>{fetched}</b><small>{search.provider.clone()}</small></span>
-                </li>
-                <li>
-                    <span class="run-dot">"+"</span>
-                    <span><b>{format!("Search created: {}", search.keyword)}</b><small>{date}</small></span>
-                </li>
-            </ol>
-        </div>
-    }
-}
-
-/// Repeat the answer-engine check on the watch's schedule./// Repeat the answer-engine check on the watch's schedule.
+/// Repeat the answer-engine check on the watch's schedule.
 ///
 /// Hangs off the existing watch rather than inventing a second schedule:
 /// a topic worth re-researching is the topic worth re-asking, and one
@@ -5423,17 +5474,18 @@ fn PromptSelection(
     view! {
         <div class="prompt-discovery">
         <h3>"Discover and approve prompts"</h3>
-        <p class="hint">"Questions, comparisons, recommendations and explicit alternatives from this search. No AI-generated suggestions. "
-            "Duplicates merge case, spacing, trailing question marks, versus/vs spellings, and exact English ‘how much does X cost’ / ‘what is the price of X’ templates. "
-            "Intent labels are keyword heuristics. Recommendations rotate across intents, up to 20. Within each intent, rank by Asked descending, then Google descending, then Bing descending, then alphabetically. Known zero ranks above unknown. For merged observations each metric uses its highest observed value, never a sum."
-        </p>
-        <p class="hint">"Google = monthly Google searches. Bing = monthly Bing searches. Asked = DataForSEO's PAA-derived relative signal, not AI query counts. "
-            "Unknown metrics remain unknown. These metrics are never added together."
-        </p>
+        <p class="hint">"Questions, comparisons and recommendations from this search, ranked by how often they are asked. Pick up to 20."</p>
+        <details class="how">
+            <summary>"How prompts are picked"</summary>
+            <p class="hint">"Taken from this search only, no AI-generated suggestions. Duplicates merge case, spacing, trailing question marks, versus/vs spellings, and exact English ‘how much does X cost’ / ‘what is the price of X’ templates. "
+                "Intent labels are keyword heuristics. Recommendations rotate across intents, up to 20. Within each intent, rank by Asked, then Google, then Bing, then alphabetically. Known zero ranks above unknown. For merged observations each metric uses its highest observed value, never a sum."
+            </p>
+            <p class="hint">"Google and Bing are monthly searches. Asked is DataForSEO's PAA-derived relative signal, not AI query counts. Unknown stays unknown, and the metrics are never added together."</p>
+        </details>
         <fieldset disabled=move || approve.pending().get() || run.pending().get()>
             <legend>"Choose 1 to 20 prompts"</legend>
             <label>"Filter candidates"
-                <input type="search" placeholder="Filter prompts or intent..." aria-label="Filter prompt candidates"
+                <input type="search" placeholder="Filter prompts or intent" aria-label="Filter prompt candidates"
                     prop:value=move || filter.get() on:input=move |ev| filter.set(event_target_value(&ev))/>
             </label>
             <p class="hint" aria-live="polite">{move || {
@@ -5469,7 +5521,7 @@ fn PromptSelection(
                             </label>
                             <span class="hint">{format!("Asked: {} · Google: {} · Bing: {}", metric_text(asked), metric_text(google), metric_text(bing))}</span>
                             <details>
-                                <summary>{format!("Provenance ({} observation(s))", candidate.provenance.len())}</summary>
+                                <summary>{match candidate.provenance.len() { 1 => "1 source".to_string(), n => format!("{n} sources") }}</summary>
                                 <ul>
                                     {candidate.provenance.into_iter().map(|p| view! {
                                         <li>
@@ -6049,7 +6101,7 @@ fn YoutubePage() -> impl IntoView {
                     let anchor_note = match (&c.anchor, c.anchor_volume) {
                         (Some(a), Some(v)) if has_est => format!("Scaled to {a} = {} YouTube searches a month.", format_volume(v)),
                         (Some(a), Some(_)) => format!("{a} had no YouTube signal, so nothing could be scaled to it."),
-                        _ => "No anchor: a ranking, not a count.".to_string(),
+                        _ => "Relative index, not search counts.".to_string(),
                     };
                     view! {
                         <section class="brief-block gap-run">
@@ -6412,10 +6464,10 @@ fn CategoryBlock(
                                     </td>
                                     <td class="group-cell">{s.modifier}</td>
                                     <td class="phrase-cell"><a href=href target="_blank" rel="noreferrer">{s.text}</a></td>
-                                    {has_volume.then(|| view! { <td class="num">{s.search_volume.map(|v| v.to_string()).unwrap_or_else(|| "Unknown".into())}</td> })}
-                                    {has_bing.then(|| view! { <td class="num">{s.bing_volume.map(|v| v.to_string()).unwrap_or_else(|| "Unknown".into())}</td> })}
-                                    {has_cpc.then(|| view! { <td class="num cpc-cell">{s.cpc.map(|v| format!("${v:.2}")).unwrap_or_else(|| "Unknown".into())}</td> })}
-                                    {has_competition.then(|| view! { <td class="num">{s.competition.map(|v| v.to_string()).unwrap_or_else(|| "Unknown".into())}</td> })}
+                                    {has_volume.then(|| view! { <td class="num">{s.search_volume.map(format_volume).unwrap_or_else(|| "–".into())}</td> })}
+                                    {has_bing.then(|| view! { <td class="num">{s.bing_volume.map(format_volume).unwrap_or_else(|| "–".into())}</td> })}
+                                    {has_cpc.then(|| view! { <td class="num cpc-cell">{s.cpc.map(|v| format!("${v:.2}")).unwrap_or_else(|| "–".into())}</td> })}
+                                    {has_competition.then(|| view! { <td class="num">{s.competition.map(|v| v.to_string()).unwrap_or_else(|| "–".into())}</td> })}
                                 </tr>
                             }
                         }).collect_view()}
@@ -6518,6 +6570,19 @@ fn wrap_words(text: &str, width: usize) -> Vec<String> {
         lines.push(cur);
     }
     lines
+}
+
+/// 65900 as "65,900", the same grouping the volumes use.
+fn group_thousands(v: i64) -> String {
+    let digits = v.unsigned_abs().to_string();
+    let mut out = String::new();
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    if v < 0 { format!("−{out}") } else { out }
 }
 
 fn format_volume(v: i64) -> String {
@@ -6674,7 +6739,7 @@ fn Wheel(groups: Vec<ModifierGroup>) -> impl IntoView {
     };
 
     // Sized from the longest label, not by taste. Phrase labels start just
-    // outside the dots and run outwards at roughly 4.6px per character at 9px
+    // outside the dots and run outwards at roughly 5.7px per character at 11px
     // type, so a 45-character phrase like "kawa dla pracowników a odliczenie
     // vat" reaches ~410px from the centre. The group arcs used to sit at 214,
     // straight through the middle of that text.
@@ -6688,12 +6753,12 @@ fn Wheel(groups: Vec<ModifierGroup>) -> impl IntoView {
     let r_hub = 92.0;
     let r_dot_min = 128.0;
     let r_dot_max = 196.0;
-    // Labels need roughly 11px of arc each at 9px type. Solving
+    // Labels need roughly 13.5px of arc each at 11px type. Solving
     // 2*pi*r/count >= 11 for r gives the radius where they stop colliding,
     // floored so a short list does not push the ring outwards needlessly.
-    let r_labels_start = (phrase_count as f64 * 11.0 / std::f64::consts::TAU).max(r_dot_max + 12.0);
+    let r_labels_start = (phrase_count as f64 * 13.5 / std::f64::consts::TAU).max(r_dot_max + 12.0);
     // Where the longest label ends, plus room for the arc and its own label.
-    let r_labels_end = r_labels_start + longest * 4.6;
+    let r_labels_end = r_labels_start + longest * 5.7;
     let r_arc = r_labels_end + 26.0;
     let size = (r_arc + 96.0) * 2.0;
     let cx = size / 2.0;
@@ -6841,7 +6906,7 @@ fn Wheel(groups: Vec<ModifierGroup>) -> impl IntoView {
                             fill=format!("hsl(12 90% {light}%)")/>
                     <text x=lx y=ly text-anchor=anchor class="lbl"
                           transform=format!("rotate({rot} {lx} {ly})")
-                          font-size="9" dominant-baseline="middle"
+                          font-size="11" dominant-baseline="middle"
                           font-family="ui-sans-serif, -apple-system, Segoe UI, Inter, system-ui, sans-serif"
                           fill="#3d3733">{text}</text>
             }));
@@ -6869,7 +6934,7 @@ fn Wheel(groups: Vec<ModifierGroup>) -> impl IntoView {
         // Presentation lives in attributes rather than the stylesheet: a PNG
         // export rasterises the serialised SVG on its own, with no access to the
         // page's CSS, so anything styled externally would come out invisible.
-        <svg class="wheel-svg" viewBox=format!("0 0 {size} {size}") role="img"
+        <svg class="wheel-svg" viewBox=format!("0 0 {size} {size}") width=format!("{size:.0}") height=format!("{size:.0}") role="img"
              xmlns="http://www.w3.org/2000/svg">
             // Interaction styles live inside the SVG, not in the stylesheet.
             // The PNG export serialises this element on its own and rasterises
