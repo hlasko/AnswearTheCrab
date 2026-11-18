@@ -1874,3 +1874,10 @@ main h2 .count { margin-left: 8px; }
 .result-head .meta .source-badge { font-size: inherit; font-weight: 400; }
 .intent-table .comp-low { color: var(--ink); font-weight: 400; }
 .ai-summary-body, .ai-summary-body p, .ai-summary-body li { font-weight: 400; }
+
+/* Projects & API */
+.project-current { margin: 0 0 10px; font-weight: 600; }
+.project-switch select { width: 100%; padding: 8px; border: 1px solid var(--line); border-radius: 8px; background: #fff; margin-bottom: 10px; }
+.sidebar-settings { display: inline-block; margin-top: 10px; font-size: 13px; color: var(--muted); }
+.token-secret { margin: 12px 0; padding: 12px 14px; border: 1px solid var(--accent); border-radius: 10px; background: #fffaf5; }
+.token-value { display: block; word-break: break-all; user-select: all; font-size: 13px; }

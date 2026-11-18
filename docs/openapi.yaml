@@ -1,0 +1,233 @@
+openapi: 3.0.3
+info:
+  title: ATP backend API
+  version: "1"
+  description: |
+    Keyword research (AnswerThePublic-style), content briefs and drafts, as a
+    service. Every call acts inside one project.
+
+    **Auth.** Send `Authorization: Bearer atp_...`. A token belongs to one
+    project; create it in the app under Settings > API tokens, or with
+    `POST /v1/tokens` while signed in. With Clerk enabled, a Clerk session JWT
+    is also accepted as the bearer; add `X-Project-Id` to choose the project.
+
+    **Async work.** Searches, briefs and drafts run on background workers.
+    `POST` returns `202` with an `id`; poll `GET` on it until `status` is
+    `done` or `failed`. Searches take seconds, briefs about a minute, drafts
+    one to three minutes.
+
+    **Errors** are `{"error": "message"}` with 401 (no or bad credentials),
+    403 (not allowed), 404 (not in your project) or 422 (invalid input).
+servers:
+  - url: /
+security:
+  - bearer: []
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+  schemas:
+    Accepted:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        status: { type: string, enum: [pending] }
+        poll: { type: string, example: /v1/searches/3f0c... }
+    Error:
+      type: object
+      properties:
+        error: { type: string }
+    Suggestion:
+      type: object
+      properties:
+        text: { type: string }
+        category: { type: string, enum: [questions, prepositions, comparisons, alphabetical, related] }
+        modifier: { type: string }
+        search_volume: { type: integer, nullable: true }
+        cpc: { type: number, nullable: true }
+        competition: { type: integer, nullable: true }
+        ai_volume: { type: integer, nullable: true }
+    SearchSummary:
+      type: object
+      properties:
+        id: { type: string }
+        keyword: { type: string }
+        language: { type: string }
+        country: { type: string }
+        source: { type: string }
+        status: { type: string, enum: [pending, running, done, failed] }
+        error: { type: string, nullable: true }
+        suggestion_count: { type: integer }
+        created_at: { type: string, format: date-time }
+paths:
+  /healthz:
+    get:
+      security: []
+      summary: Liveness check
+      responses: { "200": { description: ok } }
+  /v1/me:
+    get:
+      summary: Who the credential is and which project it acts in
+      responses: { "200": { description: Caller } }
+  /v1/markets:
+    get:
+      summary: Supported language-country pairs for `market`
+      responses: { "200": { description: List of markets } }
+  /v1/projects:
+    get:
+      summary: Projects the caller can open (a token sees only its own)
+      responses: { "200": { description: Projects } }
+    post:
+      summary: Create a project (signed-in users only)
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object, required: [name], properties: { name: { type: string } } }
+      responses: { "201": { description: Created } }
+  /v1/tokens:
+    get:
+      summary: API tokens of the current project (owner, signed in)
+      responses: { "200": { description: Tokens } }
+    post:
+      summary: Create a token; the secret is returned once
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object, required: [name], properties: { name: { type: string } } }
+      responses: { "201": { description: "{token, secret}" } }
+  /v1/tokens/{id}:
+    delete:
+      summary: Revoke a token
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { "204": { description: Revoked } }
+  /v1/settings:
+    get:
+      summary: Project settings (your site's domain)
+      responses: { "200": { description: "{domain}" } }
+    put:
+      summary: Set your site's domain, used for citation and mention checks
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object, required: [domain], properties: { domain: { type: string, example: kawa.pl } } }
+      responses: { "200": { description: "{domain}" } }
+  /v1/searches:
+    get:
+      summary: Latest search per keyword, source and market
+      responses:
+        "200":
+          description: Searches
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: "#/components/schemas/SearchSummary" } }
+    post:
+      summary: Start a keyword search
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [keyword, market]
+              properties:
+                keyword: { type: string, example: pompa ciepła }
+                market: { type: string, example: pl-pl }
+                source: { type: string, enum: [google, youtube, bing, perplexity], default: google }
+                light:
+                  type: boolean
+                  default: false
+                  description: ~14 autocomplete probes + People Also Ask + 150 Labs phrases; A-Z on demand
+      responses:
+        "202": { description: Queued, content: { application/json: { schema: { $ref: "#/components/schemas/Accepted" } } } }
+  /v1/searches/{id}:
+    get:
+      summary: A search with its suggestions (and Light-mode PAA)
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses:
+        "200":
+          description: Search
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  search: { $ref: "#/components/schemas/SearchSummary" }
+                  suggestions: { type: array, items: { $ref: "#/components/schemas/Suggestion" } }
+                  light: { type: object }
+  /v1/searches/{id}/rerun:
+    post:
+      summary: Run the same search again (new id)
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { "202": { description: Queued } }
+  /v1/searches/{id}/alphabet:
+    post:
+      summary: Light searches only. Fetch the A-Z sweep (26 queries), synchronous
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { "200": { description: "{added}" } }
+  /v1/briefs:
+    get:
+      summary: Latest 40 briefs
+      responses: { "200": { description: Briefs } }
+    post:
+      summary: Research topics into content briefs (max 20)
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [topics, market]
+              properties:
+                topics: { type: array, items: { type: string } }
+                market: { type: string, example: pl-pl }
+                search_id: { type: string, nullable: true }
+      responses: { "202": { description: "{ids, status, poll}" } }
+  /v1/briefs/{id}:
+    get:
+      summary: A brief (AI overview, cited sources, questions with volume, competitors)
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { "200": { description: Brief } }
+  /v1/briefs/{id}/drafts:
+    get:
+      summary: Drafts written from a brief
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { "200": { description: Drafts } }
+    post:
+      summary: Write a draft from a finished brief
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object, properties: { kind: { type: string, enum: [article, faq] } } }
+      responses: { "202": { description: Queued } }
+  /v1/drafts/{id}:
+    get:
+      summary: One draft
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: brief_id, in: query, required: true, schema: { type: string } }
+      responses: { "200": { description: Draft } }
+  /v1/drafts/{id}/revise:
+    post:
+      summary: Revise a draft with an instruction (new draft id)
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object, required: [instruction], properties: { instruction: { type: string } } }
+      responses: { "202": { description: Queued } }
+  /v1/watches:
+    get:
+      summary: Watched topics that re-run on a schedule
+      responses: { "200": { description: Watches } }
+    post:
+      summary: Toggle a watch for a search
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [search_id]
+              properties:
+                search_id: { type: string }
+                every_days: { type: integer, default: 7 }
+      responses: { "200": { description: "{enabled}" } }

@@ -2430,3 +2430,38 @@ mod question_volume_tests {
         assert_eq!(order, ["Jakie są 10 najlepszych komedii?", "Co warto obejrzeć?", "Jakie są nowe komedie?", "Nieznane?"]);
     }
 }
+
+
+/// A project as the switcher and API show it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProjectInfo {
+    pub id: String,
+    pub name: String,
+    pub role: String,
+    pub current: bool,
+}
+
+/// An API token, without its secret.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TokenInfo {
+    pub id: String,
+    pub name: String,
+    pub prefix: String,
+    pub created_at: String,
+    pub last_used_at: Option<String>,
+    pub revoked: bool,
+}
+
+/// A token just created; the secret is shown once.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NewToken {
+    pub token: TokenInfo,
+    pub secret: String,
+}
+
+/// Sign-in configuration the browser needs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AuthInfo {
+    pub clerk: bool,
+    pub publishable_key: Option<String>,
+}

@@ -95,6 +95,33 @@ async fn main() -> anyhow::Result<()> {
     let leptos_options = conf.leptos_options;
     let routes = generate_route_list(App);
 
+    // Browsers on another origin (the other app's UI) may call /v1 when
+    // their origin is listed in API_CORS_ORIGINS (comma-separated). Bearer
+    // tokens, not cookies, so credentials stay off.
+    fn cors_layer() -> tower_http::cors::CorsLayer {
+        use tower_http::cors::{AllowOrigin, CorsLayer};
+        let origins: Vec<axum::http::HeaderValue> = std::env::var("API_CORS_ORIGINS")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| s.parse().ok())
+            .collect();
+        CorsLayer::new()
+            .allow_origin(AllowOrigin::list(origins))
+            .allow_methods([
+                axum::http::Method::GET,
+                axum::http::Method::POST,
+                axum::http::Method::PUT,
+                axum::http::Method::DELETE,
+            ])
+            .allow_headers([
+                axum::http::header::AUTHORIZATION,
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderName::from_static("x-project-id"),
+            ])
+    }
+
     let auth_state = atp::auth::AuthState {
         pool: pool.clone(),
         config: atp::auth::AuthConfig::from_env()?,
@@ -424,7 +451,11 @@ async fn main() -> anyhow::Result<()> {
             routes,
             {
                 let state = state.clone();
-                move || provide_context(state.clone())
+                let auth_cfg = auth_state.config.clone();
+                move || {
+                    provide_context(state.clone());
+                    provide_context(auth_cfg.clone());
+                }
             },
             {
                 let leptos_options = leptos_options.clone();
@@ -432,6 +463,7 @@ async fn main() -> anyhow::Result<()> {
             },
         )
         .merge(csv_router)
+        .merge(atp::api::router(state.clone()).layer(cors_layer()))
         .fallback(leptos_axum::file_and_error_handler_with_context(
             {
                 let state = state.clone();

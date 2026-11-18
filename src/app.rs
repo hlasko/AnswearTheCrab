@@ -1541,6 +1541,108 @@ pub async fn list_watches() -> Result<Vec<WatchSummary>, ServerFnError> {
 }
 
 /// The site the user is optimising, normalised. Empty when unset.
+
+/// Projects the caller can open, the active one marked.
+#[server(ListProjects, "/api")]
+pub async fn list_projects() -> Result<Vec<crate::domain::ProjectInfo>, ServerFnError> {
+    let st = ssr::state()?;
+    let ctx = ssr::ctx()?;
+    crate::projects::list(&st.pool, &ctx)
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))
+}
+
+/// Switches the active project by setting the cookie the auth layer reads.
+/// Membership is checked here and again on every request.
+#[server(SwitchProject, "/api")]
+pub async fn switch_project(id: String) -> Result<(), ServerFnError> {
+    let st = ssr::state()?;
+    let ctx = ssr::ctx()?;
+    let pid = uuid::Uuid::parse_str(&id).map_err(|_| ServerFnError::new("bad id"))?;
+    let ok = crate::projects::can_open(&st.pool, &ctx, pid)
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))?;
+    if !ok {
+        return Err(ServerFnError::new("not found"));
+    }
+    set_project_cookie(pid);
+    leptos_axum::redirect("/");
+    Ok(())
+}
+
+#[cfg(feature = "ssr")]
+fn set_project_cookie(pid: uuid::Uuid) {
+    if let Some(res) = use_context::<leptos_axum::ResponseOptions>() {
+        if let Ok(v) = axum::http::HeaderValue::from_str(&format!(
+            "{}={pid}; Path=/; Max-Age=31536000; SameSite=Lax; HttpOnly",
+            crate::auth::PROJECT_COOKIE
+        )) {
+            res.append_header(axum::http::header::SET_COOKIE, v);
+        }
+    }
+}
+
+#[server(CreateProject, "/api")]
+pub async fn create_project(name: String) -> Result<(), ServerFnError> {
+    let st = ssr::state()?;
+    let ctx = ssr::ctx()?;
+    let p = crate::projects::create(&st.pool, &ctx, &name)
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))?;
+    if let Ok(pid) = uuid::Uuid::parse_str(&p.id) {
+        set_project_cookie(pid);
+    }
+    leptos_axum::redirect("/settings");
+    Ok(())
+}
+
+#[server(RenameProject, "/api")]
+pub async fn rename_project(name: String) -> Result<(), ServerFnError> {
+    let st = ssr::state()?;
+    let ctx = ssr::ctx()?;
+    crate::projects::rename(&st.pool, &ctx, &name)
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))
+}
+
+#[server(ListTokens, "/api")]
+pub async fn list_tokens() -> Result<Vec<crate::domain::TokenInfo>, ServerFnError> {
+    let st = ssr::state()?;
+    let ctx = ssr::ctx()?;
+    crate::projects::tokens(&st.pool, &ctx)
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))
+}
+
+#[server(CreateToken, "/api")]
+pub async fn create_token(name: String) -> Result<crate::domain::NewToken, ServerFnError> {
+    let st = ssr::state()?;
+    let ctx = ssr::ctx()?;
+    crate::projects::create_token(&st.pool, &ctx, &name)
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))
+}
+
+#[server(RevokeToken, "/api")]
+pub async fn revoke_token(id: String) -> Result<(), ServerFnError> {
+    let st = ssr::state()?;
+    let ctx = ssr::ctx()?;
+    let tid = uuid::Uuid::parse_str(&id).map_err(|_| ServerFnError::new("bad id"))?;
+    crate::projects::revoke_token(&st.pool, &ctx, tid)
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))
+}
+
+/// What the sign-in page needs: whether Clerk is on and its frontend key.
+#[server(AuthInfo, "/api")]
+pub async fn auth_info() -> Result<crate::domain::AuthInfo, ServerFnError> {
+    let cfg = use_context::<crate::auth::AuthConfig>();
+    Ok(crate::domain::AuthInfo {
+        clerk: cfg.as_ref().is_some_and(|c| c.mode == crate::auth::Mode::Clerk),
+        publishable_key: cfg.and_then(|c| c.clerk_publishable_key),
+    })
+}
+
 #[server(MyDomain, "/api")]
 pub async fn my_domain() -> Result<String, ServerFnError> {
     let st = ssr::state()?;
@@ -2614,6 +2716,8 @@ pub fn App() -> impl IntoView {
                     <Route path=StaticSegment("pages") view=PagesPage/>
                     <Route path=StaticSegment("radar") view=crate::radar::RadarPage/>
                     <Route path=(StaticSegment("brief"), ParamSegment("id")) view=BriefPage/>
+                    <Route path=StaticSegment("settings") view=SettingsPage/>
+                    <Route path=StaticSegment("sign-in") view=SignInPage/>
                 </Routes>
             </main>
             </div>
@@ -2729,8 +2833,11 @@ fn AppSidebar() -> impl IntoView {
                 </nav>
                 {move || results.get().map(|navigation| view! { <ResultNavigation navigation/> })}
                 <div class="sidebar-site">
+                    <p class="sidebar-label">"Project"</p>
+                    <ProjectSwitcher/>
                     <p class="sidebar-label">"My site"</p>
                     <MySite/>
+                    <a class="sidebar-settings" href="/settings">"Project settings & API"</a>
                 </div>
             </div>
         </aside>
@@ -4293,6 +4400,167 @@ fn ResearchButton(topic: String, market: String, kind: &'static str) -> impl Int
                 }.into_any()
             },
         }}
+    }
+}
+
+
+/// Active project, with a menu to switch. Lives in the sidebar.
+#[component]
+fn ProjectSwitcher() -> impl IntoView {
+    let switch = ServerAction::<SwitchProject>::new();
+    let list = Resource::new(|| (), |_| list_projects());
+    view! {
+        <Suspense fallback=|| ()>
+            {move || list.get().and_then(|r| r.ok()).map(|ps| {
+                let current = ps.iter().find(|p| p.current).map(|p| p.name.clone()).unwrap_or_default();
+                if ps.len() < 2 {
+                    view! { <p class="project-current">{current}</p> }.into_any()
+                } else {
+                    view! {
+                        <ActionForm action=switch attr:class="project-switch">
+                            <select name="id" aria-label="Active project"
+                                onchange="this.form.requestSubmit()">
+                                {ps.into_iter().map(|p| view! {
+                                    <option value=p.id.clone() selected=p.current>{p.name.clone()}</option>
+                                }).collect_view()}
+                            </select>
+                            <noscript><button type="submit">"Open"</button></noscript>
+                        </ActionForm>
+                    }.into_any()
+                }
+            })}
+        </Suspense>
+    }
+}
+
+/// Projects and API tokens.
+#[component]
+fn SettingsPage() -> impl IntoView {
+    let create = ServerAction::<CreateProject>::new();
+    let rename = ServerAction::<RenameProject>::new();
+    let mint = ServerAction::<CreateToken>::new();
+    let revoke = ServerAction::<RevokeToken>::new();
+    let projects = Resource::new(move || rename.version().get(), |_| list_projects());
+    let tokens = Resource::new(
+        move || (mint.version().get(), revoke.version().get()),
+        |_| list_tokens(),
+    );
+    view! {
+        <section class="result-head">
+            <h1>"Project settings"</h1>
+            <p class="meta">"Everything you research lives in a project. API tokens let another app use this backend for one project."</p>
+        </section>
+
+        <section class="brief-block">
+            <h2>"Projects"</h2>
+            <Suspense fallback=|| ()>
+                {move || projects.get().and_then(|r| r.ok()).map(|ps| view! {
+                    <ul class="q-list">
+                        {ps.into_iter().map(|p| view! {
+                            <li>
+                                <span>{p.name.clone()}</span>
+                                <span class="vol">{p.role.clone()}</span>
+                                {p.current.then(|| view! { <span class="badge">"active"</span> })}
+                            </li>
+                        }).collect_view()}
+                    </ul>
+                })}
+            </Suspense>
+            <ActionForm action=rename attr:class="mysite-form">
+                <input type="text" name="name" class="domain-input" placeholder="Rename the active project" required/>
+                <button type="submit" class="brief-submit secondary">"Rename"</button>
+            </ActionForm>
+            <ActionForm action=create attr:class="mysite-form">
+                <input type="text" name="name" class="domain-input" placeholder="New project name" required/>
+                <button type="submit" class="brief-submit">"Create project"</button>
+            </ActionForm>
+            {move || [create.value().get().and_then(|r| r.err()), rename.value().get().and_then(|r| r.err())]
+                .into_iter().flatten().next().map(|e| view! { <p class="error">{e.to_string()}</p> })}
+        </section>
+
+        <section class="brief-block">
+            <h2>"API tokens"</h2>
+            <p class="hint">
+                "Send as " <code>"Authorization: Bearer atp_..."</code> " to " <code>"/v1/..."</code>
+                ". A token acts in the active project only. API reference: "
+                <a href="/v1/openapi.yaml">"/v1/openapi.yaml"</a> "."
+            </p>
+            <ActionForm action=mint attr:class="mysite-form">
+                <input type="text" name="name" class="domain-input" placeholder="Token name, e.g. marketing app" required/>
+                <button type="submit" class="brief-submit">"Create token"</button>
+            </ActionForm>
+            {move || mint.value().get().map(|r| match r {
+                Ok(t) => view! {
+                    <div class="token-secret">
+                        <p><strong>"Copy this token now. It will not be shown again."</strong></p>
+                        <code class="token-value">{t.secret}</code>
+                    </div>
+                }.into_any(),
+                Err(e) => view! { <p class="error">{e.to_string()}</p> }.into_any(),
+            })}
+            <Suspense fallback=|| ()>
+                {move || tokens.get().map(|r| match r {
+                    Err(e) => view! { <p class="hint">{e.to_string()}</p> }.into_any(),
+                    Ok(ts) if ts.is_empty() => view! { <p class="empty">"No tokens yet."</p> }.into_any(),
+                    Ok(ts) => view! {
+                        <ul class="q-list">
+                            {ts.into_iter().map(|t| {
+                                let id = t.id.clone();
+                                view! {
+                                    <li class="with-action">
+                                        <span>{t.name.clone()} " " <code>{format!("{}…", t.prefix)}</code></span>
+                                        <span class="vol">{t.last_used_at.clone().map(|u| format!("used {}", &u[..10.min(u.len())])).unwrap_or_else(|| "never used".into())}</span>
+                                        {if t.revoked {
+                                            view! { <span class="badge">"revoked"</span> }.into_any()
+                                        } else {
+                                            view! {
+                                                <ActionForm action=revoke attr:class="rerun-form">
+                                                    <input type="hidden" name="id" value=id/>
+                                                    <button type="submit" class="rerun">"Revoke"</button>
+                                                </ActionForm>
+                                            }.into_any()
+                                        }}
+                                    </li>
+                                }
+                            }).collect_view()}
+                        </ul>
+                    }.into_any(),
+                })}
+            </Suspense>
+        </section>
+    }
+}
+
+/// Sign-in through Clerk's hosted component. Only reachable when
+/// AUTH_MODE=clerk; with auth off, everyone is the local user.
+#[component]
+fn SignInPage() -> impl IntoView {
+    let info = Resource::new(|| (), |_| auth_info());
+    view! {
+        <section class="result-head">
+            <h1>"Sign in"</h1>
+            <Suspense fallback=|| ()>
+                {move || info.get().and_then(|r| r.ok()).map(|i| match (i.clerk, i.publishable_key) {
+                    (true, Some(key)) => view! {
+                        <div id="clerk-sign-in"></div>
+                        <script
+                            async
+                            crossorigin="anonymous"
+                            data-clerk-publishable-key=key
+                            src="https://cdn.jsdelivr.net/npm/@clerk/clerk-js@5/dist/clerk.browser.js"
+                            onload="window.Clerk.load().then(function(){ if (window.Clerk.user) { location.href='/'; } else { window.Clerk.mountSignIn(document.getElementById('clerk-sign-in'), {forceRedirectUrl: '/'}); } })"
+                        ></script>
+                    }.into_any(),
+                    (true, None) => view! {
+                        <p class="error">"Clerk is on but CLERK_PUBLISHABLE_KEY is not set."</p>
+                    }.into_any(),
+                    _ => view! {
+                        <p class="meta">"Sign-in is off on this instance (AUTH_MODE=none). You are the local user."</p>
+                        <a href="/">"Go to research"</a>
+                    }.into_any(),
+                })}
+            </Suspense>
+        </section>
     }
 }
 
