@@ -43,9 +43,9 @@ pub async fn tick(
     pool: &PgPool,
     storage: &mut PostgresStorage<HarvestJob>,
 ) -> anyhow::Result<usize> {
-    type Row = (Uuid, String, String, String, String);
+    type Row = (Uuid, String, String, String, String, Uuid);
     let due: Vec<Row> = sqlx::query_as(
-        "select id, keyword, language, country, source
+        "select id, keyword, language, country, source, project_id
            from watches
           where enabled and every_days between 1 and 3650
             and (last_run_at is null
@@ -56,18 +56,19 @@ pub async fn tick(
     .await?;
 
     let mut queued = 0;
-    for (id, keyword, language, country, source) in due {
+    for (id, keyword, language, country, source, project) in due {
         if !claim_due_watch(pool, id).await? {
             continue;
         }
         let search_id: Uuid = sqlx::query_scalar(
-            "insert into searches (keyword, language, country, source)
-             values ($1, $2, $3, $4) returning id",
+            "insert into searches (keyword, language, country, source, project_id)
+             values ($1, $2, $3, $4, $5) returning id",
         )
         .bind(&keyword)
         .bind(&language)
         .bind(&country)
         .bind(&source)
+        .bind(project)
         .fetch_one(pool)
         .await?;
 
@@ -142,14 +143,9 @@ pub async fn ask_tick_with_provider(
     pool: &PgPool,
     provider: &crate::providers::dataforseo::DataForSeo,
 ) -> anyhow::Result<usize> {
-    let domain: String = sqlx::query_scalar("select value from settings where key = 'domain'")
-        .fetch_optional(pool)
-        .await?
-        .unwrap_or_default();
-
-    type Row = (Uuid, String, String, String, String);
+    type Row = (Uuid, String, String, String, String, Uuid);
     let due: Vec<Row> = sqlx::query_as(
-        "select id, keyword, language, country, source
+        "select id, keyword, language, country, source, project_id
            from watches
           where enabled and ask_ai and every_days between 1 and 3650
             and (ai_last_run_at is null
@@ -160,19 +156,28 @@ pub async fn ask_tick_with_provider(
     .await?;
 
     let mut done = 0;
-    for (id, keyword, language, country, source) in due {
+    for (id, keyword, language, country, source, project) in due {
+        // Each project has its own site to look for in the answers.
+        let domain: String = sqlx::query_scalar(
+            "select value from project_settings where project_id = $1 and key = 'domain'",
+        )
+        .bind(project)
+        .fetch_optional(pool)
+        .await?
+        .unwrap_or_default();
         // Attach answers to the latest search, but only ask the stored approved
         // snapshot. Legacy schedules without approval cannot incur calls.
         let search_id: Option<Uuid> = sqlx::query_scalar(
             "select id from searches
               where lower(keyword) = lower($1) and language = $2 and country = $3
-                and source = $4 and status = 'done'
+                and source = $4 and status = 'done' and project_id = $5
               order by created_at desc limit 1",
         )
         .bind(&keyword)
         .bind(&language)
         .bind(&country)
         .bind(&source)
+        .bind(project)
         .fetch_optional(pool)
         .await?;
         let Some(search_id) = search_id else {
@@ -204,7 +209,8 @@ pub async fn ask_tick_with_provider(
                     select 1 from prompt_selections p
                     join searches s on lower(s.keyword) = p.topic
                         and s.language = p.language and s.country = p.country
-                        and s.source = p.source
+                        and s.source = p.source and s.project_id = p.project_id
+                        and w.project_id = p.project_id
                     where s.id = $2 and s.status = 'done'
                         and lower(w.keyword) = p.topic and w.language = p.language
                         and w.country = p.country and w.source = p.source

@@ -78,7 +78,7 @@ async fn real_migrations_replay_and_preserve_radar_after_search_deletion(
                     .await?;
             }
         }
-        let (records, total) = atp::radar::load_corpus(&pool, "", "", "").await?;
+        let (records, total) = atp::radar::load_corpus(&pool, atp::auth::DEFAULT_PROJECT, "", "", "").await?;
         assert_eq!((records.len(), total), (6, 6));
         let matches = atp::radar::match_corpus(records, total, "example.com".into(), false);
         assert_eq!(matches.matching_records, 4);
@@ -86,7 +86,7 @@ async fn real_migrations_replay_and_preserve_radar_after_search_deletion(
         sqlx::query("delete from searches where id = '11111111-1111-4111-8111-111111111111'")
             .execute(&pool)
             .await?;
-        let (records, total) = atp::radar::load_corpus(&pool, "", "", "").await?;
+        let (records, total) = atp::radar::load_corpus(&pool, atp::auth::DEFAULT_PROJECT, "", "", "").await?;
         assert_eq!((records.len(), total), (6, 6));
         assert_eq!(
             records.iter().filter(|r| r.internal_link.is_none()).count(),

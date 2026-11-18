@@ -312,8 +312,9 @@ pub async fn approved(
 ) -> anyhow::Result<Vec<Candidate>> {
     let value: Option<serde_json::Value> = sqlx::query_scalar(
         "select p.prompts from prompt_selections p join searches s
-         on p.topic = lower(s.keyword) and p.language = s.language
-         and p.country = s.country and p.source = s.source where s.id = $1",
+         on p.project_id = s.project_id and p.topic = lower(s.keyword)
+         and p.language = s.language and p.country = s.country and p.source = s.source
+         where s.id = $1",
     )
     .bind(search_id)
     .fetch_optional(pool)
@@ -348,9 +349,9 @@ pub async fn save(
         "search not found"
     );
     sqlx::query(
-        "insert into prompt_selections (topic, language, country, source, prompts)
-         select lower(keyword), language, country, source, $2 from searches where id = $1
-         on conflict (topic, language, country, source) do update
+        "insert into prompt_selections (project_id, topic, language, country, source, prompts)
+         select project_id, lower(keyword), language, country, source, $2 from searches where id = $1
+         on conflict (project_id, topic, language, country, source) do update
          set prompts = excluded.prompts, approved_at = now()
          where prompt_selections.prompts is distinct from excluded.prompts",
     )

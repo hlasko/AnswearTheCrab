@@ -68,7 +68,7 @@ async fn checks(pool: &sqlx::PgPool) -> anyhow::Result<()> {
             .execute(pool)
             .await?;
     }
-    assert!(load_radar_history(pool, 0, 20).await?.entries.is_empty());
+    assert!(load_radar_history(pool, atp::auth::DEFAULT_PROJECT, 0, 20).await?.entries.is_empty());
     let record = RadarRecord {
         prompt: "Original prompt <>&".into(),
         answer: "example.com original answer".into(),
@@ -88,8 +88,8 @@ async fn checks(pool: &sqlx::PgPool) -> anyhow::Result<()> {
         true,
     );
     let original = serde_json::to_value(&result)?;
-    let first = save_radar_search(pool, result.clone(), "google_aio", "pl", "en", true).await?;
-    let loaded = load_radar_search(pool, &first.search.id)
+    let first = save_radar_search(pool, atp::auth::DEFAULT_PROJECT, result.clone(), "google_aio", "pl", "en", true).await?;
+    let loaded = load_radar_search(pool, atp::auth::DEFAULT_PROJECT, &first.search.id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("missing saved result"))?;
     assert_eq!(serde_json::to_value(loaded.results)?, original);
@@ -100,9 +100,9 @@ async fn checks(pool: &sqlx::PgPool) -> anyhow::Result<()> {
     assert!(loaded.search.subdomains);
     assert!(!loaded.search.created_at.is_empty());
     // No corpus tables exist: opening history can only read the saved snapshot.
-    assert!(load_radar_search(pool, "not-a-uuid").await.is_err());
-    assert!(load_radar_search(pool, "' OR true --").await.is_err());
-    assert!(load_radar_search(pool, &uuid::Uuid::new_v4().to_string())
+    assert!(load_radar_search(pool, atp::auth::DEFAULT_PROJECT, "not-a-uuid").await.is_err());
+    assert!(load_radar_search(pool, atp::auth::DEFAULT_PROJECT, "' OR true --").await.is_err());
+    assert!(load_radar_search(pool, atp::auth::DEFAULT_PROJECT, &uuid::Uuid::new_v4().to_string())
         .await?
         .is_none());
     assert!(
@@ -117,25 +117,25 @@ async fn checks(pool: &sqlx::PgPool) -> anyhow::Result<()> {
             .await
             .is_err()
     );
-    let second = save_radar_search(pool, result.clone(), "", "", "", false).await?;
+    let second = save_radar_search(pool, atp::auth::DEFAULT_PROJECT, result.clone(), "", "", "", false).await?;
     assert_ne!(first.search.id, second.search.id);
-    let newest = load_radar_history(pool, 0, 1).await?;
+    let newest = load_radar_history(pool, atp::auth::DEFAULT_PROJECT, 0, 1).await?;
     assert!(newest.has_more);
     assert_eq!(newest.entries[0].id, second.search.id);
     assert!(!newest.entries[0].subdomains);
     assert!(newest.entries[0].engine.is_empty());
-    let older = load_radar_history(pool, 1, 1).await?;
+    let older = load_radar_history(pool, atp::auth::DEFAULT_PROJECT, 1, 1).await?;
     assert!(!older.has_more);
     assert_eq!(older.entries[0].id, first.search.id);
-    assert!(load_radar_history(pool, 2, 1).await?.entries.is_empty());
-    assert_eq!(load_radar_history(pool, -10, 0).await?.entries.len(), 1);
+    assert!(load_radar_history(pool, atp::auth::DEFAULT_PROJECT, 2, 1).await?.entries.is_empty());
+    assert_eq!(load_radar_history(pool, atp::auth::DEFAULT_PROJECT, -10, 0).await?.entries.len(), 1);
     for _ in 0..101 {
-        save_radar_search(pool, result.clone(), "perplexity", "us", "en", false).await?;
+        save_radar_search(pool, atp::auth::DEFAULT_PROJECT, result.clone(), "perplexity", "us", "en", false).await?;
     }
-    let capped = load_radar_history(pool, 0, i64::MAX).await?;
+    let capped = load_radar_history(pool, atp::auth::DEFAULT_PROJECT, 0, i64::MAX).await?;
     assert_eq!(capped.entries.len(), 100);
     assert!(capped.has_more);
-    let tail = load_radar_history(pool, 100, 100).await?;
+    let tail = load_radar_history(pool, atp::auth::DEFAULT_PROJECT, 100, 100).await?;
     assert_eq!(tail.entries.len(), 3);
     assert!(!tail.has_more);
     let mut ids = std::collections::HashSet::new();
@@ -145,7 +145,7 @@ async fn checks(pool: &sqlx::PgPool) -> anyhow::Result<()> {
     assert_eq!(ids.len(), 103);
     assert_eq!(
         serde_json::to_value(
-            load_radar_search(pool, &first.search.id)
+            load_radar_search(pool, atp::auth::DEFAULT_PROJECT, &first.search.id)
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("snapshot disappeared"))?
                 .results

@@ -199,6 +199,7 @@ with corpus as (
         case when r.search_id is not null then '/search/' || r.search_id::text end as internal_link,
         a.urls, a.domains
  from ai_answers a join ai_answer_runs r on r.id = a.run_id
+ where r.project_id = $5
  union all
  select 'brief-answer:' || b.id::text || ':' || e.n::text,
         coalesce(e.item->>'question', b.topic), e.item->>'answer', b.created_at,
@@ -208,12 +209,12 @@ with corpus as (
  from briefs b cross join lateral jsonb_array_elements(
      case when jsonb_typeof(b.ai_answers) = 'array' then b.ai_answers else '[]'::jsonb end
  ) with ordinality e(item, n)
- where jsonb_typeof(e.item->'answer') = 'string'
+ where jsonb_typeof(e.item->'answer') = 'string' and b.project_id = $5
  union all
  select 'brief-aio:' || b.id::text, b.topic, b.ai_overview, b.created_at,
         'Brief creation time (overview capture time not stored)', 'google_aio', b.language, b.country,
         '/brief/' || b.id::text, '[]'::jsonb, b.ai_sources
- from briefs b where b.ai_overview is not null
+ from briefs b where b.ai_overview is not null and b.project_id = $5
 )
 select prompt, answer, recorded_at, timestamp_basis, engine, language, country, internal_link,
        urls, domains, count(*) over() as total_available
@@ -226,6 +227,7 @@ order by recorded_at desc, record_key asc limit $4
 #[cfg(feature = "ssr")]
 pub async fn load_corpus(
     pool: &sqlx::PgPool,
+    project: uuid::Uuid,
     engine: &str,
     country: &str,
     language: &str,
@@ -236,6 +238,7 @@ pub async fn load_corpus(
         .bind(country)
         .bind(language)
         .bind(CORPUS_LIMIT as i64)
+        .bind(project)
         .fetch_all(pool)
         .await?;
     let total = rows
@@ -319,6 +322,7 @@ fn history_summary(row: &sqlx::postgres::PgRow) -> Result<RadarSearchSummary, sq
 #[cfg(feature = "ssr")]
 pub async fn save_radar_search(
     pool: &sqlx::PgPool,
+    project: uuid::Uuid,
     results: RadarResults,
     engine: &str,
     country: &str,
@@ -326,9 +330,9 @@ pub async fn save_radar_search(
     subdomains: bool,
 ) -> Result<SavedRadarSearch, sqlx::Error> {
     let snapshot = serde_json::to_string(&results).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
-    let row = sqlx::query("insert into radar_searches (id, domain, engine, country, language, subdomains, result_snapshot) values ($1,$2,$3,$4,$5,$6,$7::jsonb) returning *")
+    let row = sqlx::query("insert into radar_searches (id, domain, engine, country, language, subdomains, result_snapshot, project_id) values ($1,$2,$3,$4,$5,$6,$7::jsonb,$8) returning *")
         .bind(uuid::Uuid::new_v4()).bind(&results.domain).bind(engine).bind(country)
-        .bind(language).bind(subdomains).bind(snapshot).fetch_one(pool).await?;
+        .bind(language).bind(subdomains).bind(snapshot).bind(project).fetch_one(pool).await?;
     Ok(SavedRadarSearch {
         search: history_summary(&row)?,
         results,
@@ -338,12 +342,13 @@ pub async fn save_radar_search(
 #[cfg(feature = "ssr")]
 pub async fn load_radar_history(
     pool: &sqlx::PgPool,
+    project: uuid::Uuid,
     offset: i64,
     limit: i64,
 ) -> Result<RadarHistoryPage, sqlx::Error> {
     let limit = limit.clamp(1, 100);
-    let rows = sqlx::query("select id, domain, engine, country, language, subdomains, created_at from radar_searches order by created_at desc, id desc limit $1 offset $2")
-        .bind(limit + 1).bind(offset.max(0)).fetch_all(pool).await?;
+    let rows = sqlx::query("select id, domain, engine, country, language, subdomains, created_at from radar_searches where project_id = $3 order by created_at desc, id desc limit $1 offset $2")
+        .bind(limit + 1).bind(offset.max(0)).bind(project).fetch_all(pool).await?;
     let has_more = rows.len() > limit as usize;
     let entries = rows
         .iter()
@@ -356,15 +361,17 @@ pub async fn load_radar_history(
 #[cfg(feature = "ssr")]
 pub async fn load_radar_search(
     pool: &sqlx::PgPool,
+    project: uuid::Uuid,
     id: &str,
 ) -> Result<Option<SavedRadarSearch>, sqlx::Error> {
     use sqlx::Row;
     let id = uuid::Uuid::parse_str(id)
         .map_err(|_| sqlx::Error::Protocol("Invalid saved search ID.".into()))?;
     let row = sqlx::query(
-        "select *, result_snapshot::text as snapshot from radar_searches where id = $1",
+        "select *, result_snapshot::text as snapshot from radar_searches where id = $1 and project_id = $2",
     )
     .bind(id)
+    .bind(project)
     .fetch_optional(pool)
     .await?;
     row.map(|row| {
@@ -381,7 +388,8 @@ pub async fn load_radar_search(
 #[server]
 pub async fn list_radar_history(offset: i64) -> Result<RadarHistoryPage, ServerFnError> {
     let state = crate::app::ssr::state()?;
-    load_radar_history(&state.pool, offset, HISTORY_PAGE_SIZE)
+    let project = crate::app::ssr::project()?;
+    load_radar_history(&state.pool, project, offset, HISTORY_PAGE_SIZE)
         .await
         .map_err(|e| {
             tracing::warn!("Radar history: {e}");
@@ -393,7 +401,8 @@ pub async fn list_radar_history(offset: i64) -> Result<RadarHistoryPage, ServerF
 pub async fn get_radar_search(id: String) -> Result<SavedRadarSearch, ServerFnError> {
     uuid::Uuid::parse_str(&id).map_err(|_| ServerFnError::new("Invalid saved search ID."))?;
     let state = crate::app::ssr::state()?;
-    load_radar_search(&state.pool, &id)
+    let project = crate::app::ssr::project()?;
+    load_radar_search(&state.pool, project, &id)
         .await
         .map_err(|e| {
             tracing::warn!("Radar snapshot: {e}");
@@ -424,12 +433,13 @@ pub async fn search_radar(
         }
     }
     let state = crate::app::ssr::state()?;
-    let (records, total) = load_corpus(&state.pool, &engine, &country, &language).await.map_err(|e| {
+    let project = crate::app::ssr::writer()?;
+    let (records, total) = load_corpus(&state.pool, project, &engine, &country, &language).await.map_err(|e| {
         tracing::warn!("Radar corpus query failed: {e}");
         ServerFnError::new("The local corpus could not be read. Please try again. No provider was called and no job was queued.")
     })?;
     let results = match_corpus(records, total, domain, subdomains.is_some());
-    save_radar_search(&state.pool, results, &engine, &country, &language, subdomains.is_some()).await
+    save_radar_search(&state.pool, project, results, &engine, &country, &language, subdomains.is_some()).await
         .map_err(|e| { tracing::warn!("Radar save failed: {e}"); ServerFnError::new("The search could not be saved. Please try again. No provider was called and no job was queued.") })
 }
 

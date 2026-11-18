@@ -89,6 +89,7 @@ pub async fn approve_prompts(
     let validated =
         validate_selection(&discovery.candidates, &selected).map_err(ServerFnError::new)?;
     let uid = uuid::Uuid::parse_str(&search_id).map_err(|_| ServerFnError::new("bad id"))?;
+    ssr::writer()?;
     crate::prompt_discovery::save(&ssr::state()?.pool, uid, &validated)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?;
@@ -292,6 +293,71 @@ pub mod ssr {
         leptos::prelude::use_context::<AppState>()
             .ok_or_else(|| ServerFnError::new("app state missing"))
     }
+
+    /// The caller, as resolved by `auth::middleware` for this request.
+    pub fn ctx() -> Result<crate::auth::AuthCtx, ServerFnError> {
+        leptos::prelude::use_context::<axum::http::request::Parts>()
+            .and_then(|p| p.extensions.get::<crate::auth::AuthCtx>().cloned())
+            .ok_or_else(|| ServerFnError::new("not signed in"))
+    }
+
+    /// The caller's project, for scoping queries.
+    pub fn project() -> Result<uuid::Uuid, ServerFnError> {
+        Ok(ctx()?.project_id)
+    }
+
+    /// Fails unless the caller may change things in their project.
+    pub fn writer() -> Result<uuid::Uuid, ServerFnError> {
+        let c = ctx()?;
+        if !c.can_write() {
+            return Err(ServerFnError::new("read-only access to this project"));
+        }
+        Ok(c.project_id)
+    }
+
+    /// Ownership checks for records addressed by id. Each returns "not
+    /// found" for another project's record, so ids from other tenants are
+    /// indistinguishable from ids that do not exist.
+    pub async fn own(
+        pool: &PgPool,
+        sql: &'static str,
+        id: uuid::Uuid,
+    ) -> Result<(), ServerFnError> {
+        let project = project()?;
+        let ok: bool = sqlx::query_scalar(sql)
+            .bind(id)
+            .bind(project)
+            .fetch_one(pool)
+            .await
+            .map_err(|e| ServerFnError::new(e.to_string()))?;
+        if ok {
+            Ok(())
+        } else {
+            Err(ServerFnError::new("not found"))
+        }
+    }
+
+    pub async fn own_search(pool: &PgPool, id: uuid::Uuid) -> Result<(), ServerFnError> {
+        own(pool, "select exists(select 1 from searches where id = $1 and project_id = $2)", id).await
+    }
+    pub async fn own_brief(pool: &PgPool, id: uuid::Uuid) -> Result<(), ServerFnError> {
+        own(pool, "select exists(select 1 from briefs where id = $1 and project_id = $2)", id).await
+    }
+    pub async fn own_draft(pool: &PgPool, id: uuid::Uuid) -> Result<(), ServerFnError> {
+        own(
+            pool,
+            "select exists(select 1 from drafts d join briefs b on b.id = d.brief_id
+                            where d.id = $1 and b.project_id = $2)",
+            id,
+        )
+        .await
+    }
+    pub async fn own_page(pool: &PgPool, id: uuid::Uuid) -> Result<(), ServerFnError> {
+        own(pool, "select exists(select 1 from tracked_pages where id = $1 and project_id = $2)", id).await
+    }
+    pub async fn own_watch(pool: &PgPool, id: uuid::Uuid) -> Result<(), ServerFnError> {
+        own(pool, "select exists(select 1 from watches where id = $1 and project_id = $2)", id).await
+    }
 }
 
 #[server(CreateSearch, "/api")]
@@ -326,6 +392,7 @@ pub async fn create_search(
         .map_err(ServerFnError::new)?;
 
     let mut st = ssr::state()?;
+    let project = ssr::writer()?;
 
     // Light runs on DataForSEO's Google endpoints only, whatever the source
     // dropdown said, so the row is stored as a Google search.
@@ -341,14 +408,15 @@ pub async fn create_search(
     };
 
     let id: uuid::Uuid = sqlx::query_scalar(
-        "insert into searches (keyword, language, country, source, mode)
-         values ($1, $2, $3, $4, $5) returning id",
+        "insert into searches (keyword, language, country, source, mode, project_id)
+         values ($1, $2, $3, $4, $5, $6) returning id",
     )
     .bind(&keyword)
     .bind(&language)
     .bind(&country)
     .bind(source.as_str())
     .bind(mode)
+    .bind(project)
     .fetch_one(&st.pool)
     .await
     .map_err(|e| ServerFnError::new(e.to_string()))?;
@@ -383,6 +451,7 @@ pub struct LightInfo {
 pub async fn get_light_info(id: String) -> Result<LightInfo, ServerFnError> {
     let uid = uuid::Uuid::parse_str(&id).map_err(|_| ServerFnError::new("bad id"))?;
     let st = ssr::state()?;
+    ssr::own_search(&st.pool, uid).await?;
     let row: Option<(String, Option<serde_json::Value>, Option<String>)> =
         sqlx::query_as("select mode, paa, az_status from searches where id = $1")
             .bind(uid)
@@ -406,6 +475,8 @@ pub async fn get_light_info(id: String) -> Result<LightInfo, ServerFnError> {
 pub async fn fetch_alphabet(id: String) -> Result<usize, ServerFnError> {
     let uid = uuid::Uuid::parse_str(&id).map_err(|_| ServerFnError::new("bad id"))?;
     let st = ssr::state()?;
+    ssr::writer()?;
+    ssr::own_search(&st.pool, uid).await?;
     let row: Option<(String, String, String, String, Option<String>)> = sqlx::query_as(
         "select keyword, language, country, mode, az_status from searches where id = $1",
     )
@@ -468,6 +539,7 @@ pub async fn get_search(id: String) -> Result<SearchResult, ServerFnError> {
     use ssr::{summary, SearchRow, SuggestionRow};
     let uid = uuid::Uuid::parse_str(&id).map_err(|_| ServerFnError::new("bad id"))?;
     let st = ssr::state()?;
+    ssr::own_search(&st.pool, uid).await?;
 
     let row: Option<SearchRow> = sqlx::query_as(
         "select id, keyword, language, country, status, error, suggestion_count, created_at,
@@ -533,18 +605,23 @@ pub async fn create_briefs(
     }
 
     let mut st = ssr::state()?;
+    let project = ssr::writer()?;
     let search_uuid = uuid::Uuid::parse_str(&search_id).ok();
+    if let Some(sid) = search_uuid {
+        ssr::own_search(&st.pool, sid).await?;
+    }
     let mut first = String::new();
 
     for topic in topics {
         let id: uuid::Uuid = sqlx::query_scalar(
-            "insert into briefs (topic, language, country, search_id)
-             values ($1, $2, $3, $4) returning id",
+            "insert into briefs (topic, language, country, search_id, project_id)
+             values ($1, $2, $3, $4, $5) returning id",
         )
         .bind(&topic)
         .bind(market.language)
         .bind(market.country)
         .bind(search_uuid)
+        .bind(project)
         .fetch_one(&st.pool)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?;
@@ -584,6 +661,8 @@ pub async fn check_citation(
 ) -> Result<Vec<CitationRecord>, ServerFnError> {
     let uid = uuid::Uuid::parse_str(&brief_id).map_err(|_| ServerFnError::new("bad id"))?;
     let st = ssr::state()?;
+    ssr::writer()?;
+    ssr::own_brief(&st.pool, uid).await?;
 
     let want = crate::aeo::normalise_domain(&domain);
     if want.is_empty() || !want.contains('.') {
@@ -624,6 +703,7 @@ pub async fn check_citation(
 #[server(CitationHistory, "/api")]
 pub async fn citation_history(domain: String) -> Result<Vec<CitationRecord>, ServerFnError> {
     let st = ssr::state()?;
+    let project = ssr::project()?;
     let want = crate::aeo::normalise_domain(&domain);
 
     type Row = (
@@ -637,11 +717,12 @@ pub async fn citation_history(domain: String) -> Result<Vec<CitationRecord>, Ser
     let rows: Vec<Row> = sqlx::query_as(
         "select b.topic, c.cited, c.citation_rank, c.organic_rank, c.created_at, c.mentions
            from citation_checks c join briefs b on b.id = c.brief_id
-          where c.domain = $1
+          where c.domain = $1 and b.project_id = $2
           order by c.created_at desc
           limit 50",
     )
     .bind(&want)
+    .bind(project)
     .fetch_all(&st.pool)
     .await
     .map_err(|e| ServerFnError::new(e.to_string()))?;
@@ -670,6 +751,8 @@ pub async fn write_draft(brief_id: String, kind: Option<String>) -> Result<Strin
 
     let uid = uuid::Uuid::parse_str(&brief_id).map_err(|_| ServerFnError::new("bad id"))?;
     let mut st = ssr::state()?;
+    ssr::writer()?;
+    ssr::own_brief(&st.pool, uid).await?;
 
     if !st.writing_enabled {
         return Err(ServerFnError::new(
@@ -751,6 +834,8 @@ pub async fn revise_draft(draft_id: String, instruction: String) -> Result<Strin
         ));
     }
     let mut st = ssr::state()?;
+    ssr::writer()?;
+    ssr::own_draft(&st.pool, parent).await?;
     if !st.writing_enabled {
         return Err(ServerFnError::new(
             "drafting is disabled: set OPENROUTER_API_KEY and restart",
@@ -812,6 +897,8 @@ pub async fn save_draft(draft_id: String, content: String) -> Result<String, Ser
         return Err(ServerFnError::new("the draft is empty"));
     }
     let st = ssr::state()?;
+    ssr::writer()?;
+    ssr::own_draft(&st.pool, parent).await?;
 
     let head: Option<(uuid::Uuid, String, Option<String>)> =
         sqlx::query_as("select brief_id, kind, content from drafts where id = $1")
@@ -847,6 +934,7 @@ pub async fn save_draft(draft_id: String, content: String) -> Result<String, Ser
 pub async fn list_drafts(brief_id: String) -> Result<Vec<Draft>, ServerFnError> {
     let uid = uuid::Uuid::parse_str(&brief_id).map_err(|_| ServerFnError::new("bad id"))?;
     let st = ssr::state()?;
+    ssr::own_brief(&st.pool, uid).await?;
 
     let rows: Vec<ssr::DraftRow> = sqlx::query_as(
         "select id, status, error, model, content, created_at, kind, instruction
@@ -882,11 +970,13 @@ pub async fn writing_enabled() -> Result<bool, ServerFnError> {
 #[server(ListBriefs, "/api")]
 pub async fn list_briefs() -> Result<Vec<Brief>, ServerFnError> {
     let st = ssr::state()?;
+    let project = ssr::project()?;
     let rows: Vec<ssr::BriefRow> = sqlx::query_as(
         "select id, topic, language, country, status, error, ai_overview,
                 ai_sources, questions, related, created_at, ai_answers, question_volumes
-           from briefs order by created_at desc limit 40",
+           from briefs where project_id = $1 order by created_at desc limit 40",
     )
+    .bind(project)
     .fetch_all(&st.pool)
     .await
     .map_err(|e| ServerFnError::new(e.to_string()))?;
@@ -902,6 +992,7 @@ pub async fn list_briefs() -> Result<Vec<Brief>, ServerFnError> {
 pub async fn get_brief(id: String) -> Result<Brief, ServerFnError> {
     let uid = uuid::Uuid::parse_str(&id).map_err(|_| ServerFnError::new("bad id"))?;
     let st = ssr::state()?;
+    ssr::own_brief(&st.pool, uid).await?;
 
     let row: Option<ssr::BriefRow> = sqlx::query_as(
         "select id, topic, language, country, status, error, ai_overview,
@@ -932,6 +1023,7 @@ pub async fn compare_search(id: String) -> Result<Option<SearchDiff>, ServerFnEr
     use ssr::{summary, SearchRow, SuggestionRow};
     let uid = uuid::Uuid::parse_str(&id).map_err(|_| ServerFnError::new("bad id"))?;
     let st = ssr::state()?;
+    ssr::own_search(&st.pool, uid).await?;
 
     let current: Option<SearchRow> = sqlx::query_as(
         "select id, keyword, language, country, status, error, suggestion_count, created_at,
@@ -954,12 +1046,14 @@ pub async fn compare_search(id: String) -> Result<Option<SearchDiff>, ServerFnEr
            from searches
           where lower(keyword) = lower($1) and source = $2 and status = 'done'
             and created_at < $3
+            and project_id = (select project_id from searches where id = $4)
           order by created_at desc
           limit 1",
     )
     .bind(&current.1)
     .bind(&current.9)
     .bind(current.7)
+    .bind(uid)
     .fetch_optional(&st.pool)
     .await
     .map_err(|e| ServerFnError::new(e.to_string()))?;
@@ -1014,6 +1108,8 @@ pub async fn rerun_search(id: String) -> Result<String, ServerFnError> {
 
     let uid = uuid::Uuid::parse_str(&id).map_err(|_| ServerFnError::new("bad id"))?;
     let mut st = ssr::state()?;
+    ssr::writer()?;
+    ssr::own_search(&st.pool, uid).await?;
 
     let original: Option<(String, String, String, String, String)> =
         sqlx::query_as("select keyword, language, country, source, mode from searches where id = $1")
@@ -1027,14 +1123,15 @@ pub async fn rerun_search(id: String) -> Result<String, ServerFnError> {
     };
 
     let new_id: uuid::Uuid = sqlx::query_scalar(
-        "insert into searches (keyword, language, country, source, mode)
-         values ($1, $2, $3, $4, $5) returning id",
+        "insert into searches (keyword, language, country, source, mode, project_id)
+         select $1, $2, $3, $4, $5, project_id from searches where id = $6 returning id",
     )
     .bind(&keyword)
     .bind(&language)
     .bind(&country)
     .bind(&source)
     .bind(&mode)
+    .bind(uid)
     .fetch_one(&st.pool)
     .await
     .map_err(|e| ServerFnError::new(e.to_string()))?;
@@ -1066,6 +1163,8 @@ pub async fn update_search(id: String) -> Result<String, ServerFnError> {
 
     let uid = uuid::Uuid::parse_str(&id).map_err(|_| ServerFnError::new("bad id"))?;
     let mut st = ssr::state()?;
+    ssr::writer()?;
+    ssr::own_search(&st.pool, uid).await?;
 
     let original: Option<(String, String, String, String, String)> =
         sqlx::query_as("select keyword, language, country, source, mode from searches where id = $1")
@@ -1079,14 +1178,15 @@ pub async fn update_search(id: String) -> Result<String, ServerFnError> {
     };
 
     let new_id: uuid::Uuid = sqlx::query_scalar(
-        "insert into searches (keyword, language, country, source, mode)
-         values ($1, $2, $3, $4, $5) returning id",
+        "insert into searches (keyword, language, country, source, mode, project_id)
+         select $1, $2, $3, $4, $5, project_id from searches where id = $6 returning id",
     )
     .bind(&keyword)
     .bind(&language)
     .bind(&country)
     .bind(&source)
     .bind(&mode)
+    .bind(uid)
     .fetch_one(&st.pool)
     .await
     .map_err(|e| ServerFnError::new(e.to_string()))?;
@@ -1116,6 +1216,7 @@ pub async fn update_search(id: String) -> Result<String, ServerFnError> {
 pub async fn source_comparison(id: String) -> Result<Option<SourceOverlap>, ServerFnError> {
     let uid = uuid::Uuid::parse_str(&id).map_err(|_| ServerFnError::new("bad id"))?;
     let st = ssr::state()?;
+    ssr::own_search(&st.pool, uid).await?;
 
     let head: Option<(String, String, String)> =
         sqlx::query_as("select keyword, language, country from searches where id = $1")
@@ -1134,6 +1235,7 @@ pub async fn source_comparison(id: String) -> Result<Option<SourceOverlap>, Serv
                from searches
               where lower(keyword) = lower($1) and language = $2 and country = $3
                 and status = 'done'
+                and project_id = (select project_id from searches where id = $4)
               order by source, created_at desc
          )
          select l.source, g.text, g.search_volume, g.cpc, g.bing_volume
@@ -1142,6 +1244,7 @@ pub async fn source_comparison(id: String) -> Result<Option<SourceOverlap>, Serv
     .bind(&keyword)
     .bind(&language)
     .bind(&country)
+    .bind(uid)
     .fetch_all(&st.pool)
     .await
     .map_err(|e| ServerFnError::new(e.to_string()))?;
@@ -1218,6 +1321,7 @@ pub async fn check_draft(draft_id: String) -> Result<DraftCheck, ServerFnError> 
 
     let uid = uuid::Uuid::parse_str(&draft_id).map_err(|_| ServerFnError::new("bad id"))?;
     let st = ssr::state()?;
+    ssr::own_draft(&st.pool, uid).await?;
 
     let head: Option<(uuid::Uuid, Option<String>)> =
         sqlx::query_as("select brief_id, content from drafts where id = $1")
@@ -1294,6 +1398,8 @@ pub async fn toggle_watch(
     let interval = DaysInterval::try_from(every_days.unwrap_or(7)).map_err(ServerFnError::new)?;
     let uid = uuid::Uuid::parse_str(&search_id).map_err(|_| ServerFnError::new("bad id"))?;
     let st = ssr::state()?;
+    let project = ssr::writer()?;
+    ssr::own_search(&st.pool, uid).await?;
 
     let head: Option<(String, String, String, String)> =
         sqlx::query_as("select keyword, language, country, source from searches where id = $1")
@@ -1308,9 +1414,9 @@ pub async fn toggle_watch(
     // The first run already happened (that is the search being watched), so
     // the clock starts now rather than firing immediately.
     let now_enabled: bool = sqlx::query_scalar(
-        "insert into watches (keyword, language, country, source, every_days, last_run_at)
-         values ($1, $2, $3, $4, $5, now())
-         on conflict (lower(keyword), language, country, source) do update
+        "insert into watches (keyword, language, country, source, every_days, last_run_at, project_id)
+         values ($1, $2, $3, $4, $5, now(), $6)
+         on conflict (project_id, lower(keyword), language, country, source) do update
             set enabled = not watches.enabled,
                 every_days = coalesce($5, watches.every_days)
          returning enabled",
@@ -1320,6 +1426,7 @@ pub async fn toggle_watch(
     .bind(&country)
     .bind(&source)
     .bind(interval.0)
+    .bind(project)
     .fetch_one(&st.pool)
     .await
     .map_err(|e| ServerFnError::new(e.to_string()))?;
@@ -1332,10 +1439,11 @@ pub async fn toggle_watch(
 pub async fn watch_status(search_id: String) -> Result<Option<i32>, ServerFnError> {
     let uid = uuid::Uuid::parse_str(&search_id).map_err(|_| ServerFnError::new("bad id"))?;
     let st = ssr::state()?;
+    ssr::own_search(&st.pool, uid).await?;
     let days: Option<i32> = sqlx::query_scalar(
         "select w.every_days from watches w join searches s
              on lower(s.keyword) = lower(w.keyword) and s.language = w.language
-            and s.country = w.country and s.source = w.source
+            and s.country = w.country and s.source = w.source and s.project_id = w.project_id
           where s.id = $1 and w.enabled",
     )
     .bind(uid)
@@ -1349,6 +1457,7 @@ pub async fn watch_status(search_id: String) -> Result<Option<i32>, ServerFnErro
 #[server(ListWatches, "/api")]
 pub async fn list_watches() -> Result<Vec<WatchSummary>, ServerFnError> {
     let st = ssr::state()?;
+    let project = ssr::project()?;
 
     type Row = (
         uuid::Uuid,
@@ -1375,10 +1484,13 @@ pub async fn list_watches() -> Result<Vec<WatchSummary>, ServerFnError> {
                          where lower(s2.keyword) = lower(w.keyword)
                            and s2.language = w.language and s2.country = w.country
                            and s2.source = w.source and s2.status = 'done'
+                           and s2.project_id = w.project_id
                          order by created_at desc limit 2) s
            ) r on true
+          where w.project_id = $1
           order by w.enabled desc, r.newest desc nulls last",
     )
+    .bind(project)
     .fetch_all(&st.pool)
     .await
     .map_err(|e| ServerFnError::new(e.to_string()))?;
@@ -1432,7 +1544,11 @@ pub async fn list_watches() -> Result<Vec<WatchSummary>, ServerFnError> {
 #[server(MyDomain, "/api")]
 pub async fn my_domain() -> Result<String, ServerFnError> {
     let st = ssr::state()?;
-    let v: Option<String> = sqlx::query_scalar("select value from settings where key = 'domain'")
+    let project = ssr::project()?;
+    let v: Option<String> = sqlx::query_scalar(
+        "select value from project_settings where project_id = $1 and key = 'domain'",
+    )
+    .bind(project)
         .fetch_optional(&st.pool)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?;
@@ -1443,9 +1559,11 @@ pub async fn my_domain() -> Result<String, ServerFnError> {
 #[server(SetMyDomain, "/api")]
 pub async fn set_my_domain(domain: String) -> Result<String, ServerFnError> {
     let st = ssr::state()?;
+    let project = ssr::writer()?;
     let d = crate::aeo::normalise_domain(&domain);
     if d.is_empty() {
-        sqlx::query("delete from settings where key = 'domain'")
+        sqlx::query("delete from project_settings where project_id = $1 and key = 'domain'")
+            .bind(project)
             .execute(&st.pool)
             .await
             .map_err(|e| ServerFnError::new(e.to_string()))?;
@@ -1455,10 +1573,11 @@ pub async fn set_my_domain(domain: String) -> Result<String, ServerFnError> {
         return Err(ServerFnError::new("enter a domain, for example kawa.pl"));
     }
     sqlx::query(
-        "insert into settings (key, value) values ('domain', $1)
-         on conflict (key) do update set value = excluded.value, updated_at = now()",
+        "insert into project_settings (project_id, key, value) values ($2, 'domain', $1)
+         on conflict (project_id, key) do update set value = excluded.value, updated_at = now()",
     )
     .bind(&d)
+    .bind(project)
     .execute(&st.pool)
     .await
     .map_err(|e| ServerFnError::new(e.to_string()))?;
@@ -1481,6 +1600,7 @@ pub async fn my_standing(brief_id: String) -> Result<Option<CitationRecord>, Ser
     }
     let uid = uuid::Uuid::parse_str(&brief_id).map_err(|_| ServerFnError::new("bad id"))?;
     let st = ssr::state()?;
+    ssr::own_brief(&st.pool, uid).await?;
     let brief = crate::draft_job::load_brief(&st.pool, uid)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?;
@@ -1503,6 +1623,7 @@ pub async fn my_standing(brief_id: String) -> Result<Option<CitationRecord>, Ser
 #[server(RunKeywordGap, "/api")]
 pub async fn run_keyword_gap(competitor: String, market: String) -> Result<GapRun, ServerFnError> {
     let st = ssr::state()?;
+    let project = ssr::writer()?;
     let mine = my_domain().await?;
     if mine.is_empty() {
         return Err(ServerFnError::new("set your site in the header first"));
@@ -1543,8 +1664,8 @@ pub async fn run_keyword_gap(competitor: String, market: String) -> Result<GapRu
     }
 
     let id: uuid::Uuid = sqlx::query_scalar(
-        "insert into gap_runs (competitor, mine, language, country, phrases, total)
-         values ($1, $2, $3, $4, $5, $6) returning id",
+        "insert into gap_runs (competitor, mine, language, country, phrases, total, project_id)
+         values ($1, $2, $3, $4, $5, $6, $7) returning id",
     )
     .bind(&competitor)
     .bind(&mine)
@@ -1552,6 +1673,7 @@ pub async fn run_keyword_gap(competitor: String, market: String) -> Result<GapRu
     .bind(m.country)
     .bind(serde_json::to_value(&phrases).unwrap_or_default())
     .bind(total as i32)
+    .bind(project)
     .fetch_one(&st.pool)
     .await
     .map_err(|e| ServerFnError::new(e.to_string()))?;
@@ -1582,12 +1704,16 @@ pub async fn summarise_section(
     refresh: Option<bool>,
 ) -> Result<crate::domain::SectionSummary, ServerFnError> {
     let st = ssr::state()?;
+    let project = ssr::writer()?;
     let k = crate::summarise::parse(&kind)
         .ok_or_else(|| ServerFnError::new(format!("unknown section: {kind}")))?;
     let uid = match search_id.as_deref().filter(|s| !s.is_empty()) {
         Some(s) => Some(uuid::Uuid::parse_str(s).map_err(|_| ServerFnError::new("bad id"))?),
         None => None,
     };
+    if let Some(id) = uid {
+        ssr::own_search(&st.pool, id).await?;
+    }
 
     if !refresh.unwrap_or(false) {
         type Row = (String, String, String, chrono::DateTime<chrono::Utc>);
@@ -1595,10 +1721,11 @@ pub async fn summarise_section(
             "select summary, facts, model, created_at from summaries
               where coalesce(search_id, '00000000-0000-0000-0000-000000000000'::uuid)
                   = coalesce($1, '00000000-0000-0000-0000-000000000000'::uuid)
-                and kind = $2",
+                and kind = $2 and project_id = $3",
         )
         .bind(uid)
         .bind(k.as_str())
+        .bind(project)
         .fetch_optional(&st.pool)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?;
@@ -1619,7 +1746,7 @@ pub async fn summarise_section(
         .map_err(|e| ServerFnError::new(e.to_string()))?
         .0
         .ok_or_else(|| ServerFnError::new("summaries need OPENROUTER_API_KEY"))?;
-    let (title, facts) = crate::summarise::facts(&st.pool, k, uid)
+    let (title, facts) = crate::summarise::facts(&st.pool, k, uid, project)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?;
     let summary = writer
@@ -1629,9 +1756,9 @@ pub async fn summarise_section(
     let model = writer.model();
 
     sqlx::query(
-        "insert into summaries (search_id, kind, facts, summary, model)
-         values ($1, $2, $3, $4, $5)
-         on conflict (coalesce(search_id, '00000000-0000-0000-0000-000000000000'::uuid), kind)
+        "insert into summaries (search_id, kind, facts, summary, model, project_id)
+         values ($1, $2, $3, $4, $5, $6)
+         on conflict (project_id, coalesce(search_id, '00000000-0000-0000-0000-000000000000'::uuid), kind)
          do update set facts = excluded.facts, summary = excluded.summary,
                        model = excluded.model, created_at = now()",
     )
@@ -1640,6 +1767,7 @@ pub async fn summarise_section(
     .bind(&facts)
     .bind(&summary)
     .bind(&model)
+    .bind(project)
     .execute(&st.pool)
     .await
     .map_err(|e| ServerFnError::new(e.to_string()))?;
@@ -1657,6 +1785,7 @@ pub async fn summarise_section(
 #[server(ListTrackedPages, "/api")]
 pub async fn list_tracked_pages() -> Result<Vec<TrackedPage>, ServerFnError> {
     let st = ssr::state()?;
+    let project = ssr::project()?;
     type Row = (
         uuid::Uuid,
         String,
@@ -1669,8 +1798,9 @@ pub async fn list_tracked_pages() -> Result<Vec<TrackedPage>, ServerFnError> {
     );
     let rows: Vec<Row> = sqlx::query_as(
         "select id, url, topic, language, country, phrases, enabled, created_at
-           from tracked_pages order by created_at desc",
+           from tracked_pages where project_id = $1 order by created_at desc",
     )
+    .bind(project)
     .fetch_all(&st.pool)
     .await
     .map_err(|e| ServerFnError::new(e.to_string()))?;
@@ -1723,6 +1853,7 @@ pub async fn track_page(
     phrases: String,
 ) -> Result<String, ServerFnError> {
     let st = ssr::state()?;
+    let project = ssr::writer()?;
     let url = url.trim().to_string();
     if url.is_empty() || !url.contains('.') {
         return Err(ServerFnError::new("enter the page's address"));
@@ -1751,9 +1882,9 @@ pub async fn track_page(
     list.truncate(crate::pages::MAX_PHRASES);
 
     let id: uuid::Uuid = sqlx::query_scalar(
-        "insert into tracked_pages (url, topic, language, country, phrases)
-         values ($1, $2, $3, $4, $5)
-         on conflict (url) do update
+        "insert into tracked_pages (url, topic, language, country, phrases, project_id)
+         values ($1, $2, $3, $4, $5, $6)
+         on conflict (project_id, url) do update
             set topic = excluded.topic, phrases = excluded.phrases, enabled = true
          returning id",
     )
@@ -1762,6 +1893,7 @@ pub async fn track_page(
     .bind(m.language)
     .bind(m.country)
     .bind(serde_json::to_value(&list).unwrap_or_default())
+    .bind(project)
     .fetch_one(&st.pool)
     .await
     .map_err(|e| ServerFnError::new(e.to_string()))?;
@@ -1773,6 +1905,8 @@ pub async fn track_page(
 pub async fn check_tracked_page(page_id: String) -> Result<PageCheck, ServerFnError> {
     let uid = uuid::Uuid::parse_str(&page_id).map_err(|_| ServerFnError::new("bad id"))?;
     let st = ssr::state()?;
+    ssr::writer()?;
+    ssr::own_page(&st.pool, uid).await?;
     let Some(provider) =
         crate::providers::dataforseo_from_env().map_err(|e| ServerFnError::new(e.to_string()))?
     else {
@@ -1790,6 +1924,8 @@ pub async fn check_tracked_page(page_id: String) -> Result<PageCheck, ServerFnEr
 pub async fn untrack_page(page_id: String) -> Result<(), ServerFnError> {
     let uid = uuid::Uuid::parse_str(&page_id).map_err(|_| ServerFnError::new("bad id"))?;
     let st = ssr::state()?;
+    ssr::writer()?;
+    ssr::own_page(&st.pool, uid).await?;
     sqlx::query("update tracked_pages set enabled = not enabled where id = $1")
         .bind(uid)
         .execute(&st.pool)
@@ -1803,6 +1939,7 @@ pub async fn untrack_page(page_id: String) -> Result<(), ServerFnError> {
 pub async fn ai_answer_runs(search_id: String) -> Result<Vec<AiAnswerRun>, ServerFnError> {
     let uid = uuid::Uuid::parse_str(&search_id).map_err(|_| ServerFnError::new("bad id"))?;
     let st = ssr::state()?;
+    ssr::own_search(&st.pool, uid).await?;
     type RunRow = (
         uuid::Uuid,
         String,
@@ -1873,6 +2010,8 @@ pub async fn ai_answer_runs(search_id: String) -> Result<Vec<AiAnswerRun>, Serve
 pub async fn ask_answer_engine(search_id: String) -> Result<AiAnswerRun, ServerFnError> {
     let uid = uuid::Uuid::parse_str(&search_id).map_err(|_| ServerFnError::new("bad id"))?;
     let st = ssr::state()?;
+    ssr::writer()?;
+    ssr::own_search(&st.pool, uid).await?;
     let Some(provider) =
         crate::providers::dataforseo_from_env().map_err(|e| ServerFnError::new(e.to_string()))?
     else {
@@ -1895,13 +2034,17 @@ pub async fn ask_answer_engine(search_id: String) -> Result<AiAnswerRun, ServerF
 pub async fn toggle_ask_ai(search_id: String) -> Result<bool, ServerFnError> {
     let uid = uuid::Uuid::parse_str(&search_id).map_err(|_| ServerFnError::new("bad id"))?;
     let st = ssr::state()?;
+    ssr::writer()?;
+    ssr::own_search(&st.pool, uid).await?;
     let now_on: Option<bool> = sqlx::query_scalar(
         "update watches w set ask_ai = not w.ask_ai
            from searches s
           where s.id = $1 and lower(s.keyword) = lower(w.keyword)
             and s.language = w.language and s.country = w.country and s.source = w.source
+            and s.project_id = w.project_id
             and (w.ask_ai or exists (
-                select 1 from prompt_selections p where p.topic = lower(s.keyword)
+                select 1 from prompt_selections p where p.project_id = s.project_id
+                  and p.topic = lower(s.keyword)
                   and p.language = s.language and p.country = s.country and p.source = s.source))
       returning w.ask_ai",
     )
@@ -1922,10 +2065,11 @@ pub async fn toggle_ask_ai(search_id: String) -> Result<bool, ServerFnError> {
 pub async fn ask_ai_status(search_id: String) -> Result<Option<bool>, ServerFnError> {
     let uid = uuid::Uuid::parse_str(&search_id).map_err(|_| ServerFnError::new("bad id"))?;
     let st = ssr::state()?;
+    ssr::own_search(&st.pool, uid).await?;
     let v: Option<bool> = sqlx::query_scalar(
         "select w.ask_ai from watches w join searches s
              on lower(s.keyword) = lower(w.keyword) and s.language = w.language
-            and s.country = w.country and s.source = w.source
+            and s.country = w.country and s.source = w.source and s.project_id = w.project_id
           where s.id = $1 and w.enabled",
     )
     .bind(uid)
@@ -1942,6 +2086,7 @@ pub async fn youtube_appetite_status(
 ) -> Result<Vec<YoutubeAppetite>, ServerFnError> {
     let uid = uuid::Uuid::parse_str(&search_id).map_err(|_| ServerFnError::new("bad id"))?;
     let st = ssr::state()?;
+    ssr::own_search(&st.pool, uid).await?;
     type Row = (
         String,
         i32,
@@ -1989,6 +2134,8 @@ pub async fn youtube_appetite_run(
 ) -> Result<Vec<YoutubeAppetite>, ServerFnError> {
     let uid = uuid::Uuid::parse_str(&search_id).map_err(|_| ServerFnError::new("bad id"))?;
     let st = ssr::state()?;
+    ssr::writer()?;
+    ssr::own_search(&st.pool, uid).await?;
     let head: Option<(String, String)> =
         sqlx::query_as("select language, country from searches where id = $1")
             .bind(uid)
@@ -2091,6 +2238,7 @@ pub async fn youtube_appetite_run(
 pub async fn youtube_status(search_id: String) -> Result<Option<YoutubeCheck>, ServerFnError> {
     let uid = uuid::Uuid::parse_str(&search_id).map_err(|_| ServerFnError::new("bad id"))?;
     let st = ssr::state()?;
+    ssr::own_search(&st.pool, uid).await?;
     type Row = (
         String,
         serde_json::Value,
@@ -2129,6 +2277,8 @@ pub async fn youtube_status(search_id: String) -> Result<Option<YoutubeCheck>, S
 pub async fn youtube_check(search_id: String) -> Result<YoutubeCheck, ServerFnError> {
     let uid = uuid::Uuid::parse_str(&search_id).map_err(|_| ServerFnError::new("bad id"))?;
     let st = ssr::state()?;
+    ssr::writer()?;
+    ssr::own_search(&st.pool, uid).await?;
     let head: Option<(String, String, String)> =
         sqlx::query_as("select keyword, language, country from searches where id = $1")
             .bind(uid)
@@ -2206,6 +2356,7 @@ pub async fn youtube_compare(
     anchor_volume: Option<i64>,
 ) -> Result<YoutubeCompare, ServerFnError> {
     let st = ssr::state()?;
+    let project = ssr::writer()?;
     let m = crate::domain::market(&market)
         .ok_or_else(|| ServerFnError::new(format!("unsupported market: {market}")))?;
     let mut list: Vec<String> = topics
@@ -2297,14 +2448,15 @@ pub async fn youtube_compare(
     });
 
     let id: uuid::Uuid = sqlx::query_scalar(
-        "insert into youtube_compares (language, country, rows, anchor, anchor_volume)
-         values ($1, $2, $3, $4, $5) returning id",
+        "insert into youtube_compares (language, country, rows, anchor, anchor_volume, project_id)
+         values ($1, $2, $3, $4, $5, $6) returning id",
     )
     .bind(m.language)
     .bind(m.country)
     .bind(serde_json::to_value(&rows).unwrap_or_default())
     .bind(&anchor)
     .bind(anchor_volume.map(|v| v as i32))
+    .bind(project)
     .fetch_one(&st.pool)
     .await
     .map_err(|e| ServerFnError::new(e.to_string()))?;
@@ -2324,6 +2476,7 @@ pub async fn youtube_compare(
 #[server(ListYoutubeCompares, "/api")]
 pub async fn list_youtube_compares() -> Result<Vec<YoutubeCompare>, ServerFnError> {
     let st = ssr::state()?;
+    let project = ssr::project()?;
     type Row = (
         uuid::Uuid,
         String,
@@ -2335,8 +2488,9 @@ pub async fn list_youtube_compares() -> Result<Vec<YoutubeCompare>, ServerFnErro
     );
     let rows: Vec<Row> = sqlx::query_as(
         "select id, language, country, rows, anchor, anchor_volume, created_at
-           from youtube_compares order by created_at desc limit 20",
+           from youtube_compares where project_id = $1 order by created_at desc limit 20",
     )
+    .bind(project)
     .fetch_all(&st.pool)
     .await
     .map_err(|e| ServerFnError::new(e.to_string()))?;
@@ -2358,6 +2512,7 @@ pub async fn list_youtube_compares() -> Result<Vec<YoutubeCompare>, ServerFnErro
 #[server(ListGapRuns, "/api")]
 pub async fn list_gap_runs() -> Result<Vec<GapRun>, ServerFnError> {
     let st = ssr::state()?;
+    let project = ssr::project()?;
     type Row = (
         uuid::Uuid,
         String,
@@ -2370,8 +2525,9 @@ pub async fn list_gap_runs() -> Result<Vec<GapRun>, ServerFnError> {
     );
     let rows: Vec<Row> = sqlx::query_as(
         "select id, competitor, mine, language, country, phrases, total, created_at
-           from gap_runs order by created_at desc limit 20",
+           from gap_runs where project_id = $1 order by created_at desc limit 20",
     )
+    .bind(project)
     .fetch_all(&st.pool)
     .await
     .map_err(|e| ServerFnError::new(e.to_string()))?;
@@ -2394,6 +2550,7 @@ pub async fn list_gap_runs() -> Result<Vec<GapRun>, ServerFnError> {
 pub async fn recent_searches() -> Result<Vec<SearchSummary>, ServerFnError> {
     use ssr::{summary, SearchRow};
     let st = ssr::state()?;
+    let project = ssr::project()?;
     // One row per keyword+source+locale, newest first. Running the same search
     // seven times is normal (that is how the comparison view gets something to
     // compare) but a list of seven identical rows is useless: what a reader
@@ -2402,9 +2559,10 @@ pub async fn recent_searches() -> Result<Vec<SearchSummary>, ServerFnError> {
         "select distinct on (lower(keyword), source, language, country)
                 id, keyword, language, country, status, error, suggestion_count, created_at,
                 provider, source
-           from searches
+           from searches where project_id = $1
           order by lower(keyword), source, language, country, created_at desc",
     )
+    .bind(project)
     .fetch_all(&st.pool)
     .await
     .map_err(|e| ServerFnError::new(e.to_string()))?;

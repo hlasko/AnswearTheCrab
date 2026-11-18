@@ -60,6 +60,7 @@ async fn main() -> anyhow::Result<()> {
         include_str!("../migrations/0023_light_mode.sql"),
         include_str!("../migrations/0024_citation_mentions.sql"),
         include_str!("../migrations/0025_question_volumes.sql"),
+        include_str!("../migrations/0026_projects.sql"),
     ] {
         sqlx::raw_sql(sql).execute(&pool).await?;
     }
@@ -94,6 +95,18 @@ async fn main() -> anyhow::Result<()> {
     let leptos_options = conf.leptos_options;
     let routes = generate_route_list(App);
 
+    let auth_state = atp::auth::AuthState {
+        pool: pool.clone(),
+        config: atp::auth::AuthConfig::from_env()?,
+    };
+    tracing::info!(
+        "auth mode: {}",
+        match auth_state.config.mode {
+            atp::auth::Mode::None => "none (local user, set AUTH_MODE=clerk to require sign-in)",
+            atp::auth::Mode::Clerk => "clerk",
+        }
+    );
+
     let state = AppState {
         pool: pool.clone(),
         storage: storage.clone(),
@@ -107,12 +120,24 @@ async fn main() -> anyhow::Result<()> {
     type CsvRow = (String, String, String, Option<i64>, Option<f64>);
 
     async fn export_csv(
+        axum::Extension(auth): axum::Extension<atp::auth::AuthCtx>,
         Path(id): Path<String>,
         axum::extract::State(state): axum::extract::State<AppState>,
     ) -> impl IntoResponse {
         let Ok(uid) = uuid::Uuid::parse_str(id.trim_end_matches(".csv")) else {
             return (StatusCode::BAD_REQUEST, "bad id").into_response();
         };
+        let owned: bool = sqlx::query_scalar(
+            "select exists(select 1 from searches s where s.id = $1 and s.project_id = $2)",
+        )
+        .bind(uid)
+        .bind(auth.project_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or(false);
+        if !owned {
+            return (StatusCode::NOT_FOUND, "not found").into_response();
+        }
         let rows: Result<Vec<CsvRow>, _> = sqlx::query_as(
             "select category, modifier, text, search_volume, cpc from suggestions where search_id = $1
               order by category, modifier, search_volume desc nulls last, text",
@@ -163,6 +188,7 @@ async fn main() -> anyhow::Result<()> {
 
     /// Brief as markdown or as a prompt, depending on the extension.
     async fn export_brief_md(
+        axum::Extension(auth): axum::Extension<atp::auth::AuthCtx>,
         Path(id): Path<String>,
         axum::extract::State(state): axum::extract::State<AppState>,
     ) -> impl IntoResponse {
@@ -172,6 +198,17 @@ async fn main() -> anyhow::Result<()> {
         else {
             return (StatusCode::BAD_REQUEST, "bad id").into_response();
         };
+        let owned: bool = sqlx::query_scalar(
+            "select exists(select 1 from briefs s where s.id = $1 and s.project_id = $2)",
+        )
+        .bind(uid)
+        .bind(auth.project_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or(false);
+        if !owned {
+            return (StatusCode::NOT_FOUND, "not found").into_response();
+        }
 
         let row: Option<BriefExportRow> = match sqlx::query_as(
             "select topic, status, ai_overview, ai_sources, questions, related,
@@ -267,12 +304,24 @@ async fn main() -> anyhow::Result<()> {
 
     /// A finished draft as markdown.
     async fn export_draft(
+        axum::Extension(auth): axum::Extension<atp::auth::AuthCtx>,
         Path(id): Path<String>,
         axum::extract::State(state): axum::extract::State<AppState>,
     ) -> impl IntoResponse {
         let Ok(uid) = uuid::Uuid::parse_str(id.trim_end_matches(".md")) else {
             return (StatusCode::BAD_REQUEST, "bad id").into_response();
         };
+        let owned: bool = sqlx::query_scalar(
+            "select exists(select 1 from drafts d join briefs s on s.id = d.brief_id where d.id = $1 and s.project_id = $2)",
+        )
+        .bind(uid)
+        .bind(auth.project_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or(false);
+        if !owned {
+            return (StatusCode::NOT_FOUND, "not found").into_response();
+        }
         let row: Option<(Option<String>, String)> =
             sqlx::query_as("select content, kind from drafts where id = $1")
                 .bind(uid)
@@ -305,12 +354,24 @@ async fn main() -> anyhow::Result<()> {
 
     /// FAQPage JSON-LD for a finished FAQ draft, as a script tag to paste.
     async fn export_schema(
+        axum::Extension(auth): axum::Extension<atp::auth::AuthCtx>,
         Path(id): Path<String>,
         axum::extract::State(state): axum::extract::State<AppState>,
     ) -> impl IntoResponse {
         let Ok(uid) = uuid::Uuid::parse_str(id.trim_end_matches(".html")) else {
             return (StatusCode::BAD_REQUEST, "bad id").into_response();
         };
+        let owned: bool = sqlx::query_scalar(
+            "select exists(select 1 from drafts d join briefs s on s.id = d.brief_id where d.id = $1 and s.project_id = $2)",
+        )
+        .bind(uid)
+        .bind(auth.project_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or(false);
+        if !owned {
+            return (StatusCode::NOT_FOUND, "not found").into_response();
+        }
         let row: Option<(Option<String>, String)> =
             sqlx::query_as("select content, kind from drafts where id = $1")
                 .bind(uid)
@@ -378,7 +439,11 @@ async fn main() -> anyhow::Result<()> {
             },
             shell,
         ))
-        .with_state(leptos_options);
+        .with_state(leptos_options)
+        .layer(axum::middleware::from_fn_with_state(
+            auth_state.clone(),
+            atp::auth::middleware,
+        ));
 
     // Watched topics re-run themselves; see `watch.rs`. Spawned before the
     // worker takes ownership of the storage handle.

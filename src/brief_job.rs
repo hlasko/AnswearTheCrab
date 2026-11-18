@@ -241,7 +241,11 @@ pub async fn build_brief(
     // is fresh. This is what makes "researched again later" comparable, and
     // doing it here rather than on page view keeps page rendering read-only.
     if let Ok(Some(domain)) =
-        sqlx::query_scalar::<_, String>("select value from settings where key = 'domain'")
+        sqlx::query_scalar::<_, String>(
+            "select ps.value from project_settings ps join briefs b on b.project_id = ps.project_id
+              where b.id = $1 and ps.key = 'domain'",
+        )
+        .bind(job.brief_id)
             .fetch_optional(pool)
             .await
     {

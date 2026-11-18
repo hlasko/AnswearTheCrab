@@ -188,7 +188,7 @@ async fn run_database_checks(pool: &sqlx::PgPool) -> Result<(), Box<dyn std::err
       insert into ai_answers values ('00000000-0000-0000-0000-000000000001', 'Whitespace answer', E' \n\t', '[]', '["example.com"]');
       insert into briefs values ('00000000-0000-0000-0000-000000000005', 'Empty snapshots', '2026-11-06 07:00:00+00', 'en', 'us', '[{"question":"Empty","answer":""},{"question":"Whitespace","answer":" \n\t"}]', E' \n\t', '["example.com"]');
     "#).execute(pool).await?;
-    let (rows, total) = load_corpus(pool, "", "", "").await?;
+    let (rows, total) = load_corpus(pool, atp::auth::DEFAULT_PROJECT, "", "", "").await?;
     assert_eq!((rows.len(), total), (3, 3));
     assert_eq!(rows[0].recorded_at, "2026-11-06T06:00:00.000000Z");
     assert!(rows[0]
@@ -197,27 +197,27 @@ async fn run_database_checks(pool: &sqlx::PgPool) -> Result<(), Box<dyn std::err
         .is_some_and(|link| link.starts_with("/search/")));
     let all = match_corpus(rows, total, "example.com".into(), false);
     assert_eq!((all.matching_records, all.distinct_prompts), (3, 2));
-    let (aio, total) = load_corpus(pool, "google_aio", "pl", "pl").await?;
+    let (aio, total) = load_corpus(pool, atp::auth::DEFAULT_PROJECT, "google_aio", "pl", "pl").await?;
     assert_eq!(total, 1);
     assert!(aio[0].urls.is_empty());
     assert_eq!(aio[0].domains, ["example.com"]);
-    assert_eq!(load_corpus(pool, "perplexity", "pl", "pl").await?.1, 1);
-    assert_eq!(load_corpus(pool, "", "us", "en").await?.1, 1);
-    assert_eq!(load_corpus(pool, "", "zz", "").await?.1, 0);
+    assert_eq!(load_corpus(pool, atp::auth::DEFAULT_PROJECT, "perplexity", "pl", "pl").await?.1, 1);
+    assert_eq!(load_corpus(pool, atp::auth::DEFAULT_PROJECT, "", "us", "en").await?.1, 1);
+    assert_eq!(load_corpus(pool, atp::auth::DEFAULT_PROJECT, "", "zz", "").await?.1, 0);
     sqlx::query("insert into ai_answers select '00000000-0000-0000-0000-000000000001'::uuid, 'Prompt ' || n, 'No domain', '[]'::jsonb, '[]'::jsonb from generate_series(1, 5001) n").execute(pool).await?;
-    let (rows, total) = load_corpus(pool, "", "", "").await?;
+    let (rows, total) = load_corpus(pool, atp::auth::DEFAULT_PROJECT, "", "", "").await?;
     assert_eq!(total, 5004);
     assert_eq!(rows.len(), CORPUS_LIMIT);
     // Old brief snapshots are outside the cap, not silently counted as examined.
     assert!(rows
         .iter()
         .all(|r| r.engine == "perplexity" && r.country == "us"));
-    assert_eq!(load_corpus(pool, "google_aio", "", "").await?.1, 1);
+    assert_eq!(load_corpus(pool, atp::auth::DEFAULT_PROJECT, "google_aio", "", "").await?.1, 1);
     // This permissive fixture can model a malformed legacy row. Decoding a
     // required timestamp must return an error rather than panic in Row::get.
     sqlx::query("update ai_answer_runs set created_at = null")
         .execute(pool)
         .await?;
-    assert!(load_corpus(pool, "", "", "").await.is_err());
+    assert!(load_corpus(pool, atp::auth::DEFAULT_PROJECT, "", "", "").await.is_err());
     Ok(())
 }

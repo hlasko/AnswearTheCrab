@@ -55,9 +55,10 @@ pub async fn facts(
     pool: &PgPool,
     kind: Kind,
     search_id: Option<Uuid>,
+    project: Uuid,
 ) -> anyhow::Result<(String, String)> {
     if kind == Kind::Pages {
-        return pages(pool).await;
+        return pages(pool, project).await;
     }
     let Some(search_id) = search_id else {
         anyhow::bail!("this summary needs a search");
@@ -77,7 +78,7 @@ pub async fn facts(
         Kind::Phrases => phrases(pool, search_id, &keyword, &market).await,
         Kind::Answers => answers(pool, search_id, &keyword).await,
         Kind::Youtube => youtube(pool, search_id, &keyword).await,
-        Kind::Pages => return pages(pool).await,
+        Kind::Pages => return pages(pool, project).await,
     }?;
     // The first live summary came back in English over Polish phrases,
     // because "the language of the data" is ambiguous when the data is a
@@ -383,11 +384,13 @@ async fn youtube(
     ))
 }
 
-async fn pages(pool: &PgPool) -> anyhow::Result<(String, String)> {
+async fn pages(pool: &PgPool, project: Uuid) -> anyhow::Result<(String, String)> {
     type Row = (Uuid, String, String, chrono::DateTime<chrono::Utc>);
     let rows: Vec<Row> = sqlx::query_as(
-        "select id, url, topic, created_at from tracked_pages where enabled order by created_at",
+        "select id, url, topic, created_at from tracked_pages
+          where enabled and project_id = $1 order by created_at",
     )
+    .bind(project)
     .fetch_all(pool)
     .await?;
     anyhow::ensure!(!rows.is_empty(), "no pages tracked yet");

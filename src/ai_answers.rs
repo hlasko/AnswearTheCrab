@@ -64,8 +64,8 @@ pub async fn ask_and_store(
     // insert must not leave a run header or a misleading subset of answers.
     let mut transaction = pool.begin().await?;
     let run_id: Uuid = sqlx::query_scalar(
-        "insert into ai_answer_runs (search_id, topic, language, country, domain)
-         values ($1, $2, $3, $4, $5) returning id",
+        "insert into ai_answer_runs (search_id, topic, language, country, domain, project_id)
+         select $1, $2, $3, $4, $5, project_id from searches where id = $1 returning id",
     )
     .bind(search_id)
     .bind(&topic)

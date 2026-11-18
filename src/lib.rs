@@ -10,6 +10,8 @@ pub mod radar;
 #[cfg(feature = "ssr")]
 pub mod ai_answers;
 #[cfg(feature = "ssr")]
+pub mod auth;
+#[cfg(feature = "ssr")]
 pub mod brief_job;
 #[cfg(feature = "ssr")]
 pub mod draft_job;
