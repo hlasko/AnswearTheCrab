@@ -6,6 +6,7 @@
 //!   Bing; the Google variant is also the fallback when no keys are configured.
 
 pub mod dataforseo;
+pub mod light;
 pub mod perplexity;
 pub mod suggest;
 

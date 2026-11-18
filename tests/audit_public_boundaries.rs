@@ -16,7 +16,7 @@ async fn public_search_rejects_bad_inputs_before_queue_access() {
         ),
         ("coffee".to_string(), "pl-pl", "not-a-source", "source"),
     ] {
-        let result = atp::app::create_search(keyword, market.into(), source.into()).await;
+        let result = atp::app::create_search(keyword, market.into(), source.into(), None).await;
         assert!(
             matches!(result, Err(error) if error.to_string().to_lowercase().contains(expected) && !error.to_string().contains("app state missing"))
         );

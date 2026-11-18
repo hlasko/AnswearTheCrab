@@ -294,6 +294,9 @@ pub async fn create_search(
     keyword: String,
     market: String,
     source: String,
+    /// "light" for the Light ATP run; the checkbox is absent when off.
+    #[server(default)]
+    light: Option<String>,
 ) -> Result<String, ServerFnError> {
     use apalis::prelude::Storage;
 
@@ -319,14 +322,28 @@ pub async fn create_search(
 
     let mut st = ssr::state()?;
 
+    // Light runs on DataForSEO's Google endpoints only, whatever the source
+    // dropdown said, so the row is stored as a Google search.
+    let mode = if light.is_some_and(|v| !v.is_empty() && v != "off") {
+        "light"
+    } else {
+        "full"
+    };
+    let source = if mode == "light" {
+        crate::domain::Source::Google
+    } else {
+        source
+    };
+
     let id: uuid::Uuid = sqlx::query_scalar(
-        "insert into searches (keyword, language, country, source)
-         values ($1, $2, $3, $4) returning id",
+        "insert into searches (keyword, language, country, source, mode)
+         values ($1, $2, $3, $4, $5) returning id",
     )
     .bind(&keyword)
     .bind(&language)
     .bind(&country)
     .bind(source.as_str())
+    .bind(mode)
     .fetch_one(&st.pool)
     .await
     .map_err(|e| ServerFnError::new(e.to_string()))?;
@@ -338,12 +355,107 @@ pub async fn create_search(
             language,
             country,
             source: source.as_str().to_string(),
+            mode: mode.to_string(),
         })
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?;
 
     leptos_axum::redirect(&format!("/search/{id}"));
     Ok(id.to_string())
+}
+
+/// What the Light panel on a result page needs: the run's mode, its People
+/// Also Ask questions and where the optional A-Z sweep stands.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct LightInfo {
+    pub light: bool,
+    pub paa: Vec<String>,
+    /// None until asked for; then running, done or failed.
+    pub az_status: Option<String>,
+}
+
+#[server(GetLightInfo, "/api")]
+pub async fn get_light_info(id: String) -> Result<LightInfo, ServerFnError> {
+    let uid = uuid::Uuid::parse_str(&id).map_err(|_| ServerFnError::new("bad id"))?;
+    let st = ssr::state()?;
+    let row: Option<(String, Option<serde_json::Value>, Option<String>)> =
+        sqlx::query_as("select mode, paa, az_status from searches where id = $1")
+            .bind(uid)
+            .fetch_optional(&st.pool)
+            .await
+            .map_err(|e| ServerFnError::new(e.to_string()))?;
+    let (mode, paa, az_status) = row.ok_or_else(|| ServerFnError::new("search not found"))?;
+    Ok(LightInfo {
+        light: mode == "light",
+        paa: paa
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default(),
+        az_status,
+    })
+}
+
+/// The on-demand A-Z sweep for a Light run: 26 autocomplete calls, appended
+/// to the same search. Runs inline (a few seconds at the usual concurrency)
+/// and reloads the page when done.
+#[server(FetchAlphabet, "/api")]
+pub async fn fetch_alphabet(id: String) -> Result<usize, ServerFnError> {
+    let uid = uuid::Uuid::parse_str(&id).map_err(|_| ServerFnError::new("bad id"))?;
+    let st = ssr::state()?;
+    let row: Option<(String, String, String, String, Option<String>)> = sqlx::query_as(
+        "select keyword, language, country, mode, az_status from searches where id = $1",
+    )
+    .bind(uid)
+    .fetch_optional(&st.pool)
+    .await
+    .map_err(|e| ServerFnError::new(e.to_string()))?;
+    let (keyword, language, country, mode, az) =
+        row.ok_or_else(|| ServerFnError::new("search not found"))?;
+    if mode != "light" {
+        return Err(ServerFnError::new("A-Z on demand is for Light searches"));
+    }
+    if az.as_deref() == Some("running") {
+        return Err(ServerFnError::new("A-Z is already being fetched"));
+    }
+    let dfs = crate::providers::dataforseo_from_env()
+        .map_err(|e| ServerFnError::new(e.to_string()))?
+        .ok_or_else(|| ServerFnError::new("DataForSEO credentials are not set"))?;
+
+    sqlx::query("update searches set az_status = 'running' where id = $1")
+        .bind(uid)
+        .execute(&st.pool)
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))?;
+
+    let items = crate::providers::light::alphabet(&dfs, &keyword, &language, &country).await;
+    let mut added = 0usize;
+    for s in &items {
+        let r = sqlx::query(
+            "insert into suggestions (search_id, text, category, modifier)
+             values ($1, $2, $3, $4) on conflict (search_id, text) do nothing",
+        )
+        .bind(uid)
+        .bind(&s.text)
+        .bind(&s.category)
+        .bind(&s.modifier)
+        .execute(&st.pool)
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))?;
+        added += r.rows_affected() as usize;
+    }
+    let status = if items.is_empty() { "failed" } else { "done" };
+    sqlx::query(
+        "update searches set az_status = $2,
+                suggestion_count = (select count(*) from suggestions where search_id = $1)
+          where id = $1",
+    )
+    .bind(uid)
+    .bind(status)
+    .execute(&st.pool)
+    .await
+    .map_err(|e| ServerFnError::new(e.to_string()))?;
+
+    leptos_axum::redirect(&format!("/search/{id}"));
+    Ok(added)
 }
 
 #[server(GetSearch, "/api")]
@@ -894,25 +1006,26 @@ pub async fn rerun_search(id: String) -> Result<String, ServerFnError> {
     let uid = uuid::Uuid::parse_str(&id).map_err(|_| ServerFnError::new("bad id"))?;
     let mut st = ssr::state()?;
 
-    let original: Option<(String, String, String, String)> =
-        sqlx::query_as("select keyword, language, country, source from searches where id = $1")
+    let original: Option<(String, String, String, String, String)> =
+        sqlx::query_as("select keyword, language, country, source, mode from searches where id = $1")
             .bind(uid)
             .fetch_optional(&st.pool)
             .await
             .map_err(|e| ServerFnError::new(e.to_string()))?;
 
-    let Some((keyword, language, country, source)) = original else {
+    let Some((keyword, language, country, source, mode)) = original else {
         return Err(ServerFnError::new("search not found"));
     };
 
     let new_id: uuid::Uuid = sqlx::query_scalar(
-        "insert into searches (keyword, language, country, source)
-         values ($1, $2, $3, $4) returning id",
+        "insert into searches (keyword, language, country, source, mode)
+         values ($1, $2, $3, $4, $5) returning id",
     )
     .bind(&keyword)
     .bind(&language)
     .bind(&country)
     .bind(&source)
+    .bind(&mode)
     .fetch_one(&st.pool)
     .await
     .map_err(|e| ServerFnError::new(e.to_string()))?;
@@ -924,6 +1037,7 @@ pub async fn rerun_search(id: String) -> Result<String, ServerFnError> {
             language,
             country,
             source,
+            mode,
         })
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?;
@@ -944,25 +1058,26 @@ pub async fn update_search(id: String) -> Result<String, ServerFnError> {
     let uid = uuid::Uuid::parse_str(&id).map_err(|_| ServerFnError::new("bad id"))?;
     let mut st = ssr::state()?;
 
-    let original: Option<(String, String, String, String)> =
-        sqlx::query_as("select keyword, language, country, source from searches where id = $1")
+    let original: Option<(String, String, String, String, String)> =
+        sqlx::query_as("select keyword, language, country, source, mode from searches where id = $1")
             .bind(uid)
             .fetch_optional(&st.pool)
             .await
             .map_err(|e| ServerFnError::new(e.to_string()))?;
 
-    let Some((keyword, language, country, source)) = original else {
+    let Some((keyword, language, country, source, mode)) = original else {
         return Err(ServerFnError::new("search not found"));
     };
 
     let new_id: uuid::Uuid = sqlx::query_scalar(
-        "insert into searches (keyword, language, country, source)
-         values ($1, $2, $3, $4) returning id",
+        "insert into searches (keyword, language, country, source, mode)
+         values ($1, $2, $3, $4, $5) returning id",
     )
     .bind(&keyword)
     .bind(&language)
     .bind(&country)
     .bind(&source)
+    .bind(&mode)
     .fetch_one(&st.pool)
     .await
     .map_err(|e| ServerFnError::new(e.to_string()))?;
@@ -974,6 +1089,7 @@ pub async fn update_search(id: String) -> Result<String, ServerFnError> {
             language,
             country,
             source,
+            mode,
         })
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?;
@@ -2564,6 +2680,7 @@ fn HomePage() -> impl IntoView {
             <ActionForm action=submit>
                 <div class="search-box">
                     <input type="text" name="keyword" placeholder="e.g. cold brew coffee" required autofocus/>
+                    <LightToggle/>
                     <select name="source" aria-label="Source">
                         {Source::all().iter().map(|s| view! {
                             <option value=s.as_str()>{s.label()}</option>
@@ -2756,6 +2873,8 @@ fn ResultView(result: SearchResult) -> impl IntoView {
                 </p>
             })}
         </section>
+
+        <LightPanel id=s.id.clone() running/>
 
         <ChangesSince id=s.id.clone()/>
 
@@ -3572,6 +3691,89 @@ fn Watches() -> impl IntoView {
 }
 
 /// Runs the same search again so the comparison view has something to compare.
+/// The Light switch beside the keyword. Remembers the last choice in
+/// localStorage; off by default, so the original flow is what a new visitor gets.
+#[component]
+fn LightToggle() -> impl IntoView {
+    let on = RwSignal::new(false);
+    #[cfg(feature = "hydrate")]
+    {
+        Effect::new(move |_| {
+            let saved = web_sys::window()
+                .and_then(|w| w.local_storage().ok().flatten())
+                .and_then(|st| st.get_item("atp.light").ok().flatten());
+            if saved.as_deref() == Some("1") {
+                on.set(true);
+            }
+        });
+    }
+    let toggle = move |ev: leptos::ev::Event| {
+        let v = event_target_checked(&ev);
+        on.set(v);
+        #[cfg(feature = "hydrate")]
+        if let Some(st) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+            let _ = st.set_item("atp.light", if v { "1" } else { "0" });
+        }
+    };
+    view! {
+        <label class="light-toggle" title="Light: ~14 autocomplete queries, People Also Ask and 150 Labs phrases. A-Z on demand.">
+            <input type="checkbox" name="light" value="on"
+                prop:checked=move || on.get() on:change=toggle/>
+            <span class="light-switch" aria-hidden="true"></span>
+            <span>"Light"</span>
+        </label>
+    }
+}
+
+/// Light-only block on a result page: People Also Ask and the A-Z button.
+/// Renders nothing for the original mode.
+#[component]
+fn LightPanel(id: String, running: bool) -> impl IntoView {
+    let key = id.clone();
+    let info = Resource::new(move || key.clone(), get_light_info);
+    let fetch = ServerAction::<FetchAlphabet>::new();
+    view! {
+        <Suspense fallback=|| ()>
+            {move || info.get().and_then(|r| r.ok()).filter(|i| i.light).map(|i| {
+                let id = id.clone();
+                let az_done = i.az_status.as_deref() == Some("done");
+                view! {
+                    <section class="light-panel">
+                        <div class="light-head">
+                            <span class="light-badge">"Light"</span>
+                            {(!running).then(|| if az_done {
+                                view! { <span class="light-note">"A-Z added to Alphabeticals"</span> }.into_any()
+                            } else {
+                                view! {
+                                    <ActionForm action=fetch attr:class="az-form">
+                                        <input type="hidden" name="id" value=id.clone()/>
+                                        <button type="submit" class="rerun" disabled=move || fetch.pending().get()>
+                                            {move || if fetch.pending().get() { "Fetching A-Z (26 queries)..." } else { "Fetch A-Z" }}
+                                        </button>
+                                    </ActionForm>
+                                }.into_any()
+                            })}
+                            {move || fetch.value().get().and_then(|r| r.err()).map(|e| view! {
+                                <span class="error">{e.to_string()}</span>
+                            })}
+                        </div>
+                        <h3>"People also ask"</h3>
+                        {if i.paa.is_empty() {
+                            view! { <p class="empty">{if running { "Working on it..." } else { "Google showed no People Also Ask block for this keyword." }}</p> }.into_any()
+                        } else {
+                            view! {
+                                <ul class="paa-list">
+                                    {i.paa.iter().map(|q| view! { <li>{q.clone()}</li> }).collect_view()}
+                                </ul>
+                            }.into_any()
+                        }}
+                    </section>
+                }
+            })}
+        </Suspense>
+    }
+}
+
 #[component]
 fn RerunButton(id: String) -> impl IntoView {
     let rerun = ServerAction::<RerunSearch>::new();

@@ -17,6 +17,10 @@ pub struct HarvestJob {
     /// before multi-source support still deserialise.
     #[serde(default)]
     pub source: String,
+    /// `light` for the Light ATP run; anything else (or missing, for jobs
+    /// queued before Light existed) is the original harvest, unchanged.
+    #[serde(default)]
+    pub mode: String,
 }
 
 pub const QUEUE: &str = "atp::harvest";
@@ -48,10 +52,32 @@ pub async fn harvest(
         .await
         .map_err(to_err)?;
 
-    match providers
-        .harvest(source, &job.keyword, &job.language, &job.country)
-        .await
-    {
+    let light = job.mode == "light";
+    let mut paa: Option<Vec<String>> = None;
+    let harvested = if light {
+        match crate::providers::dataforseo_from_env() {
+            Ok(Some(dfs)) => crate::providers::light::harvest(
+                &dfs,
+                &job.keyword,
+                &job.language,
+                &job.country,
+            )
+            .await
+            .map(|h| {
+                paa = Some(h.paa);
+                h.suggestions
+            }),
+            Ok(None) => Err(anyhow::anyhow!(
+                "Light mode needs DataForSEO credentials (DATAFORSEO_LOGIN/PASSWORD)"
+            )),
+            Err(e) => Err(e),
+        }
+    } else {
+        providers
+            .harvest(source, &job.keyword, &job.language, &job.country)
+            .await
+    };
+    match harvested {
         Ok(mut items) => {
             let metrics_provider = match crate::providers::dataforseo_from_env() {
                 Ok(provider) => provider,
@@ -205,6 +231,15 @@ pub async fn harvest(
             .execute(&mut *tx)
             .await
             .map_err(to_err)?;
+
+            if light {
+                sqlx::query("update searches set provider = 'dataforseo-light', paa = $2 where id = $1")
+                    .bind(job.search_id)
+                    .bind(serde_json::to_value(paa.unwrap_or_default()).unwrap_or_default())
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(to_err)?;
+            }
 
             tx.commit().await.map_err(to_err)?;
             tracing::info!("stored {} suggestions for {}", items.len(), job.search_id);

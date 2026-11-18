@@ -162,6 +162,17 @@ impl DataForSeo {
         Ok(this)
     }
 
+    /// Overrides the Labs result cap (Light mode asks for a short list).
+    pub fn with_limit(mut self, limit: usize) -> Self {
+        self.limit = limit.clamp(1, 1000);
+        self
+    }
+
+    /// Parallel request cap, for Light mode's own fan-out.
+    pub fn concurrency(&self) -> usize {
+        self.concurrency
+    }
+
     /// Selects the sourcing strategy.
     pub fn with_mode(mut self, mode: Mode) -> Self {
         self.mode = mode;
@@ -385,7 +396,7 @@ impl DataForSeo {
         Ok(out)
     }
 
-    async fn post(&self, path: &str, body: Value) -> anyhow::Result<Value> {
+    pub(crate) async fn post(&self, path: &str, body: Value) -> anyhow::Result<Value> {
         let resp = self
             .client
             .post(format!("{}{path}", self.base_url))
@@ -427,7 +438,7 @@ impl DataForSeo {
     }
 
     /// One autocomplete call. Returns the suggestion strings.
-    async fn autocomplete(
+    pub(crate) async fn autocomplete(
         &self,
         keyword: &str,
         language: &str,
@@ -849,7 +860,7 @@ impl DataForSeo {
 
     /// One Labs call returning long-tail phrases that contain the seed keyword,
     /// with search volume, CPC and competition already attached.
-    async fn keyword_suggestions(
+    pub(crate) async fn keyword_suggestions(
         &self,
         keyword: &str,
         language: &str,
