@@ -794,6 +794,40 @@ impl DataForSeo {
         Ok(map)
     }
 
+    /// Google volume from DataForSEO Labs' own database: one cheap call
+    /// ($0.01 + per keyword) that answers in seconds, unlike Google Ads.
+    /// Phrases Labs does not know are simply absent from the map.
+    pub async fn labs_volume(
+        &self,
+        keywords: &[String],
+        language: &str,
+        country: &str,
+    ) -> anyhow::Result<HashMap<String, i64>> {
+        let body = json!([{
+            "keywords": keywords,
+            "language_code": language,
+            "location_code": location_code(country),
+        }]);
+        let value = self
+            .post("/v3/dataforseo_labs/google/keyword_overview/live", body)
+            .await?;
+        let mut map = HashMap::new();
+        for it in value
+            .pointer("/tasks/0/result/0/items")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let (Some(k), Some(v)) = (
+                it.get("keyword").and_then(Value::as_str),
+                it.pointer("/keyword_info/search_volume").and_then(Value::as_i64),
+            ) {
+                map.insert(k.to_lowercase(), v);
+            }
+        }
+        Ok(map)
+    }
+
     /// Monthly Google search volume for a few phrases, keyed by lowercase phrase.
     pub async fn google_volume(
         &self,

@@ -59,6 +59,7 @@ async fn main() -> anyhow::Result<()> {
         include_str!("../migrations/0022_radar_searches.sql"),
         include_str!("../migrations/0023_light_mode.sql"),
         include_str!("../migrations/0024_citation_mentions.sql"),
+        include_str!("../migrations/0025_question_volumes.sql"),
     ] {
         sqlx::raw_sql(sql).execute(&pool).await?;
     }
@@ -216,6 +217,7 @@ async fn main() -> anyhow::Result<()> {
             questions: strings(questions),
             related: strings(related),
             ai_answers: serde_json::from_value(answers).unwrap_or_default(),
+            question_volumes: Default::default(),
             created_at: String::new(),
             competitors: comps
                 .into_iter()

@@ -932,6 +932,7 @@ mod tests {
     fn brief_with(pages: &[(usize, bool)], ai: bool) -> Brief {
         Brief {
             ai_answers: vec![],
+            question_volumes: Default::default(),
             id: "x".into(),
             topic: "t".into(),
             language: "pl".into(),
@@ -1274,7 +1275,57 @@ pub struct Brief {
     /// which sites it cites. Empty when the topic was never asked.
     #[serde(default)]
     pub ai_answers: Vec<AiAnswer>,
+    /// Volumes per question, when measured. See [`QuestionVolume`].
+    #[serde(default)]
+    pub question_volumes: std::collections::HashMap<String, QuestionVolume>,
     pub created_at: String,
+}
+
+/// How much demand a People Also Ask question has.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QuestionVolume {
+    /// Monthly Google searches, when Google knows the phrase (rare for full
+    /// questions: 1 of 15 in the first measured brief).
+    pub google: Option<i64>,
+    /// DataForSEO's AI search volume: how often the question is put to AI
+    /// assistants. Known for nearly every question.
+    pub ai: Option<i64>,
+}
+
+/// The phrase a volume lookup expects: lowercase, no question mark.
+pub fn volume_key(q: &str) -> String {
+    q.trim()
+        .trim_end_matches(['?', '!', '.'])
+        .trim()
+        .to_lowercase()
+}
+
+impl Brief {
+    /// Questions with their volumes, highest first: AI volume, then Google,
+    /// then the original order for unmeasured ones.
+    pub fn questions_by_volume(&self) -> Vec<(String, QuestionVolume)> {
+        let mut out: Vec<(usize, String, QuestionVolume)> = self
+            .questions
+            .iter()
+            .enumerate()
+            .map(|(i, q)| {
+                let v = self
+                    .question_volumes
+                    .get(&volume_key(q))
+                    .cloned()
+                    .unwrap_or_default();
+                (i, q.clone(), v)
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.2.ai
+                .unwrap_or(-1)
+                .cmp(&a.2.ai.unwrap_or(-1))
+                .then(b.2.google.unwrap_or(-1).cmp(&a.2.google.unwrap_or(-1)))
+                .then(a.0.cmp(&b.0))
+        });
+        out.into_iter().map(|(_, q, v)| (q, v)).collect()
+    }
 }
 
 /// An AI reading of one section, with the facts it was given.
@@ -2356,5 +2407,26 @@ mod youtube_tests {
             None,
             "unrepresentable change is unknown"
         );
+    }
+}
+
+#[cfg(test)]
+mod question_volume_tests {
+    use super::*;
+
+    #[test]
+    fn questions_sort_by_ai_then_google_then_original_order() {
+        let mut b: Brief = serde_json::from_value(serde_json::json!({
+            "id": "x", "topic": "t", "language": "pl", "country": "pl", "status": "done",
+            "error": null, "ai_overview": null, "ai_sources": [], "related": [],
+            "competitors": [], "created_at": "",
+            "questions": ["Jakie są nowe komedie?", "Jakie są 10 najlepszych komedii?", "Co warto obejrzeć?", "Nieznane?"]
+        }))
+        .unwrap();
+        b.question_volumes.insert(volume_key("Jakie są 10 najlepszych komedii?"), QuestionVolume { google: None, ai: Some(170) });
+        b.question_volumes.insert(volume_key("Co warto obejrzeć?"), QuestionVolume { google: Some(50), ai: Some(22) });
+        b.question_volumes.insert(volume_key("Jakie są nowe komedie?"), QuestionVolume { google: None, ai: Some(1) });
+        let order: Vec<String> = b.questions_by_volume().into_iter().map(|(q, _)| q).collect();
+        assert_eq!(order, ["Jakie są 10 najlepszych komedii?", "Co warto obejrzeć?", "Jakie są nowe komedie?", "Nieznane?"]);
     }
 }

@@ -228,6 +228,7 @@ mod tests {
     fn brief(ai: Option<&str>, headings: &[&[&str]]) -> Brief {
         Brief {
             ai_answers: vec![],
+            question_volumes: Default::default(),
             id: "x".into(),
             topic: "jak parzyć kawę w dripie".into(),
             language: "pl".into(),

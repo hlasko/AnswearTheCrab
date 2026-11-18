@@ -219,6 +219,7 @@ pub mod ssr {
         serde_json::Value,
         chrono::DateTime<chrono::Utc>,
         serde_json::Value,
+        Option<serde_json::Value>,
     );
 
     /// id, status, error, model, content, created_at, kind, instruction
@@ -262,6 +263,10 @@ pub mod ssr {
             questions: strings(r.8),
             related: strings(r.9),
             ai_answers: serde_json::from_value(r.11).unwrap_or_default(),
+            question_volumes: r
+                .12
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default(),
             created_at: r.10.to_rfc3339(),
             competitors: comps
                 .into_iter()
@@ -879,7 +884,7 @@ pub async fn list_briefs() -> Result<Vec<Brief>, ServerFnError> {
     let st = ssr::state()?;
     let rows: Vec<ssr::BriefRow> = sqlx::query_as(
         "select id, topic, language, country, status, error, ai_overview,
-                ai_sources, questions, related, created_at, ai_answers
+                ai_sources, questions, related, created_at, ai_answers, question_volumes
            from briefs order by created_at desc limit 40",
     )
     .fetch_all(&st.pool)
@@ -900,7 +905,7 @@ pub async fn get_brief(id: String) -> Result<Brief, ServerFnError> {
 
     let row: Option<ssr::BriefRow> = sqlx::query_as(
         "select id, topic, language, country, status, error, ai_overview,
-                ai_sources, questions, related, created_at, ai_answers
+                ai_sources, questions, related, created_at, ai_answers, question_volumes
            from briefs where id = $1",
     )
     .bind(uid)
@@ -5030,12 +5035,22 @@ fn BriefView(brief: Brief) -> impl IntoView {
                     "Taken from People Also Ask; usable as FAQ headings as they are. A question \
                      big enough for its own piece can be briefed on its own."
                 </p>
+                <p class="hint">
+                    "Sorted by demand. AI = monthly questions put to AI assistants (DataForSEO \
+                     AI search volume); Google = monthly Google searches, shown when Google knows \
+                     the exact phrase, which is rare for full questions."
+                </p>
                 <ul class="q-list">
-                    {brief.questions.clone().into_iter().map(|q| {
+                    {brief.questions_by_volume().into_iter().map(|(q, v)| {
                         let market = format!("{}-{}", brief.language, brief.country);
+                        let ai = v.ai.map(|n| format!("AI {}", format_volume(n))).unwrap_or_else(|| "AI –".into());
+                        let google = v.google.map(|n| format!("Google {}", format_volume(n)));
                         view! {
                             <li class="with-action">
                                 <span>{q.clone()}</span>
+                                <span class="vol q-vol" title="Monthly volume">
+                                    {ai}{google.map(|g| format!(" · {g}"))}
+                                </span>
                                 <ResearchButton topic=q market kind="brief"/>
                             </li>
                         }

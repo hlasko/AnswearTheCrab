@@ -178,6 +178,7 @@ pub async fn load_brief(pool: &PgPool, id: Uuid) -> anyhow::Result<crate::domain
         questions: strings(questions),
         related: strings(related),
         ai_answers: serde_json::from_value(answers).unwrap_or_default(),
+        question_volumes: Default::default(),
         created_at: String::new(),
         competitors: comps
             .into_iter()

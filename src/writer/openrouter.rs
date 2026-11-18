@@ -205,6 +205,7 @@ mod tests {
     fn brief() -> Brief {
         Brief {
             ai_answers: vec![],
+            question_volumes: Default::default(),
             id: "x".into(),
             topic: "jak odkamienić ekspres".into(),
             language: "pl".into(),

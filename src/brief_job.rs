@@ -167,6 +167,43 @@ pub async fn build_brief(
         .map_err(to_err)?;
     }
 
+    // Demand per People Also Ask question, so the list can be ranked. AI
+    // volume knows nearly every question; Google (via Labs, which answers in
+    // seconds) only the shorter ones. About $0.02 a brief; failure leaves the
+    // list in Google's order rather than failing the brief.
+    let mut question_volumes: std::collections::HashMap<String, crate::domain::QuestionVolume> =
+        Default::default();
+    if !findings.questions.is_empty() {
+        if let Ok(Some(dfs)) = crate::providers::dataforseo_from_env() {
+            let keys: Vec<String> = findings
+                .questions
+                .iter()
+                .map(|q| crate::domain::volume_key(q))
+                .collect();
+            let (ai, google) = tokio::join!(
+                dfs.ai_volume(&keys, &job.language, &job.country),
+                dfs.labs_volume(&keys, &job.language, &job.country),
+            );
+            let ai = ai.unwrap_or_else(|e| {
+                tracing::warn!("question ai volume skipped: {e}");
+                Default::default()
+            });
+            let google = google.unwrap_or_else(|e| {
+                tracing::warn!("question google volume skipped: {e}");
+                Default::default()
+            });
+            for k in keys {
+                let v = crate::domain::QuestionVolume {
+                    google: google.get(&k).copied(),
+                    ai: ai.get(&k).map(|(cur, _)| *cur),
+                };
+                if v.google.is_some() || v.ai.is_some() {
+                    question_volumes.insert(k, v);
+                }
+            }
+        }
+    }
+
     sqlx::query(
         "update briefs
             set status = 'done',
@@ -176,7 +213,8 @@ pub async fn build_brief(
                 ai_sources = $4,
                 questions = $5,
                 related = $6,
-                ai_answers = $7
+                ai_answers = $7,
+                question_volumes = $8
           where id = $1",
     )
     .bind(job.brief_id)
@@ -192,6 +230,7 @@ pub async fn build_brief(
     .bind(serde_json::to_value(&findings.questions).unwrap_or_default())
     .bind(serde_json::to_value(&findings.related).unwrap_or_default())
     .bind(serde_json::to_value(&answers).unwrap_or_default())
+    .bind(serde_json::to_value(&question_volumes).unwrap_or_default())
     .execute(&mut *tx)
     .await
     .map_err(to_err)?;
@@ -208,6 +247,7 @@ pub async fn build_brief(
     {
         let brief = crate::domain::Brief {
             ai_answers: answers.clone(),
+            question_volumes: Default::default(),
             id: job.brief_id.to_string(),
             topic: job.topic.clone(),
             language: job.language.clone(),
