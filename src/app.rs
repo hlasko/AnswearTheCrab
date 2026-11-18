@@ -2943,11 +2943,18 @@ fn AppSidebar() -> impl IntoView {
                 </nav>
                 {move || results.get().map(|navigation| view! { <ResultNavigation navigation/> })}
                 <div class="sidebar-site">
-                    <p class="sidebar-label">"Project"</p>
+                    <a class="sidebar-label sidebar-label-link" href="/projects">"Projects"
+                        <span aria-hidden="true">" →"</span></a>
                     <ProjectSwitcher/>
                     <p class="sidebar-label">"My site"</p>
                     <MySite/>
-                    <a class="sidebar-settings" href="/settings">"Project settings & API"</a>
+                    <a class="sidebar-settings-btn" href="/settings">
+                        <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                            <circle cx="12" cy="12" r="3"/>
+                            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h0a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h0a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v0a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+                        </svg>
+                        <span>"Settings"</span>
+                    </a>
                 </div>
             </div>
         </aside>
@@ -4520,7 +4527,6 @@ fn ProjectSwitcher() -> impl IntoView {
     let switch = ServerAction::<SwitchProject>::new();
     let list = Resource::new(|| (), |_| list_projects());
     view! {
-        <a class="project-all" href="/projects">"All projects"</a>
         <Suspense fallback=|| ()>
             {move || list.get().and_then(|r| r.ok()).map(|ps| {
                 let current = ps.iter().find(|p| p.current).map(|p| p.name.clone()).unwrap_or_default();

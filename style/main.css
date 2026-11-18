@@ -1945,3 +1945,8 @@ main h2 .count { margin-left: 8px; }
 .project-card .brief-submit { width: 100%; }
 .project-all { display: block; font-size: 13px; color: var(--muted); text-decoration: none; margin-bottom: 4px; }
 .project-all:hover { color: var(--accent); }
+.sidebar-label-link { display: block; text-decoration: none; }
+.sidebar-label-link:hover { color: var(--accent); }
+.sidebar-settings-btn { display: inline-flex; align-items: center; gap: 7px; margin-top: 14px; padding: 7px 12px; border: 1px solid var(--line); border-radius: 9px; background: #fff; text-decoration: none; font-size: 13px; font-weight: 500; color: var(--ink); }
+.sidebar-settings-btn:hover { border-color: var(--accent); color: var(--accent); }
+.sidebar-settings-btn { display: flex; width: fit-content; }
