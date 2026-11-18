@@ -17,6 +17,7 @@ const WORDS: &[(&str, &[&str])] = &[
     ("fr", &["le", "la", "les", "de", "des", "et", "en", "pour", "avec", "une", "du", "est", "meilleurs"]),
     ("pt", &["os", "as", "de", "e", "em", "para", "com", "que", "na", "no", "melhores", "uma", "filmes", "ver", "do", "da"]),
     ("it", &["il", "la", "gli", "di", "e", "in", "per", "con", "che", "migliori", "una", "del", "della"]),
+    ("cs", &["v", "a", "je", "na", "pro", "nejlepší", "filmy", "žánru", "jak", "se", "které", "ve"]),
     ("tr", &["ve", "bir", "için", "ile", "bu", "en", "izlemeye", "değer", "olan"]),
 ];
 
@@ -27,6 +28,7 @@ const LETTERS: &[(&str, &[char])] = &[
     ("es", &['ñ', '¿', '¡']),
     ("pt", &['ã', 'õ', 'ç']),
     ("tr", &['ı', 'ğ', 'ş']),
+    ("cs", &['ě', 'ř', 'ů', 'ť', 'ď', 'ň']),
 ];
 
 fn score(text: &str, lang: &str) -> usize {
@@ -80,8 +82,34 @@ pub fn is_foreign(text: &str, market_lang: &str) -> bool {
     best_other >= 3 && best_other >= 2 * mine + 2
 }
 
+/// Country-code TLDs that mark a site as serving another market.
+const CC_TLDS: &[&str] = &[
+    "ru", "ua", "by", "kz", "cz", "sk", "tr", "pt", "br", "es", "it", "fr", "de", "nl", "hu",
+    "ro", "bg", "gr", "jp", "cn", "kr", "pl", "uk", "at", "ch", "se", "no", "dk", "fi", "mx", "ar",
+];
+
+/// True when `host` sits on another country's TLD than `country`'s.
+/// Generic TLDs (.com, .org, .net) never count: they serve every market.
+pub fn foreign_tld(host: &str, country: &str) -> bool {
+    let tld = host.rsplit('.').next().unwrap_or("").to_lowercase();
+    let mine = match country.to_lowercase().as_str() {
+        "gb" => "uk".to_string(),
+        c => c.to_string(),
+    };
+    CC_TLDS.contains(&tld.as_str()) && tld != mine
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn foreign_tld_ignores_generic_and_own_country() {
+        assert!(super::foreign_tld("kinootsev.ru", "pl"));
+        assert!(super::foreign_tld("csfd.cz", "pl"));
+        assert!(!super::foreign_tld("filmweb.pl", "pl"));
+        assert!(!super::foreign_tld("netflix.com", "pl"));
+        assert!(!super::foreign_tld("bbc.co.uk", "gb"));
+    }
+
     use super::*;
 
     #[test]
@@ -92,6 +120,7 @@ mod tests {
         ));
         assert!(is_foreign("netflix'te izlemeye değer komedi içerikleri", "pl"));
         assert!(is_foreign("Лучшие комедии Netflix", "pl"));
+        assert!(is_foreign("Nejlepší filmy Netflix v žánru Komedie", "pl"));
     }
 
     #[test]

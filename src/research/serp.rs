@@ -555,7 +555,12 @@ impl ResearchSource for SerpSource {
                 c.title.as_deref().unwrap_or(""),
                 c.description.as_deref().unwrap_or("")
             );
-            !super::lang::is_foreign(&text, language)
+            // A title that is a bare URL ("https://kinootsev.ru/...") says
+            // where the page lives even when the redirect did not resolve.
+            let title_host = c.title.as_deref().and_then(host_of);
+            let off_market = super::lang::foreign_tld(&c.domain, country)
+                || title_host.is_some_and(|h| super::lang::foreign_tld(&h, country));
+            !off_market && !super::lang::is_foreign(&text, language)
         });
         let dropped = before - findings.competitors.len();
         if dropped > 0 {
