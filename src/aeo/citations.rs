@@ -20,6 +20,8 @@ pub struct CitationCheck {
     pub citation_rank: Option<usize>,
     /// Position in the organic results.
     pub organic_rank: Option<i32>,
+    /// Times the brand is named in the AI answer text, links or not.
+    pub mentions: usize,
 }
 
 impl CitationCheck {
@@ -74,7 +76,14 @@ pub fn check(brief: &Brief, domain: &str) -> CitationCheck {
         .find(|c| normalise_domain(&c.domain) == want)
         .map(|c| c.rank);
 
+    let mentions = brief
+        .ai_overview
+        .as_deref()
+        .map(|t| super::mentions::count(t, &super::mentions::brand_from_domain(&want)))
+        .unwrap_or(0);
+
     CitationCheck {
+        mentions,
         domain: want,
         cited: citation_rank.is_some(),
         citation_rank,

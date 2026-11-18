@@ -17,6 +17,7 @@ pub mod clusters;
 pub mod evidence;
 pub mod gap;
 pub mod intent;
+pub mod mentions;
 pub mod priority;
 pub mod quotable;
 pub mod schema;

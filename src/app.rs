@@ -593,12 +593,13 @@ pub async fn check_citation(
     let c = crate::aeo::check(&brief, &want);
 
     sqlx::query(
-        "insert into citation_checks (brief_id, domain, cited, citation_rank, organic_rank)
-         values ($1, $2, $3, $4, $5)
+        "insert into citation_checks (brief_id, domain, cited, citation_rank, organic_rank, mentions)
+         values ($1, $2, $3, $4, $5, $6)
          on conflict (brief_id, domain) do update
             set cited = excluded.cited,
                 citation_rank = excluded.citation_rank,
                 organic_rank = excluded.organic_rank,
+                mentions = excluded.mentions,
                 created_at = now()",
     )
     .bind(uid)
@@ -606,6 +607,7 @@ pub async fn check_citation(
     .bind(c.cited)
     .bind(c.citation_rank.map(|r| r as i32))
     .bind(c.organic_rank)
+    .bind(c.mentions as i32)
     .execute(&st.pool)
     .await
     .map_err(|e| ServerFnError::new(e.to_string()))?;
@@ -625,9 +627,10 @@ pub async fn citation_history(domain: String) -> Result<Vec<CitationRecord>, Ser
         Option<i32>,
         Option<i32>,
         chrono::DateTime<chrono::Utc>,
+        i32,
     );
     let rows: Vec<Row> = sqlx::query_as(
-        "select b.topic, c.cited, c.citation_rank, c.organic_rank, c.created_at
+        "select b.topic, c.cited, c.citation_rank, c.organic_rank, c.created_at, c.mentions
            from citation_checks c join briefs b on b.id = c.brief_id
           where c.domain = $1
           order by c.created_at desc
@@ -646,6 +649,7 @@ pub async fn citation_history(domain: String) -> Result<Vec<CitationRecord>, Ser
             cited: r.1,
             citation_rank: r.2,
             organic_rank: r.3,
+            mentions: r.5,
             created_at: r.4.format("%Y-%m-%d %H:%M").to_string(),
         })
         .collect())
@@ -1482,6 +1486,7 @@ pub async fn my_standing(brief_id: String) -> Result<Option<CitationRecord>, Ser
         cited: c.cited,
         citation_rank: c.citation_rank.map(|r| r as i32),
         organic_rank: c.organic_rank,
+        mentions: c.mentions as i32,
         created_at: String::new(),
     }))
 }
@@ -4182,6 +4187,15 @@ fn MySite() -> impl IntoView {
     }
 }
 
+/// One line on how often the brand is named in the AI answer text.
+fn mention_line(n: i32) -> String {
+    match n {
+        0 => "Brand not named in the AI answer text.".to_string(),
+        1 => "Brand named once in the AI answer text (no link needed to be seen).".to_string(),
+        n => format!("Brand named {n} times in the AI answer text (no link needed to be seen)."),
+    }
+}
+
 /// Whether a site is being cited for this topic, and how that has changed.
 ///
 /// This is the only honest check on whether any AEO work is doing anything, so
@@ -4214,8 +4228,11 @@ fn CitationTracker(brief_id: String) -> impl IntoView {
                     } else {
                         format!("{}: not in the top results for this topic.", c.domain)
                     };
+                    let named = mention_line(c.mentions);
+                    let named_class = if c.mentions >= 1 { "verdict cited mentions" } else { "verdict mentions" };
                     view! {
                         <p class=if c.cited { "verdict cited mine" } else { "verdict mine" }>{verdict}</p>
+                        <p class=named_class>{named}</p>
                     }
                 })}
             </Suspense>
@@ -4254,8 +4271,11 @@ fn CitationTracker(brief_id: String) -> impl IntoView {
                             "Not in the top results for this topic. Citation almost always \
                              follows ranking, so classic visibility comes first here.".to_string()
                         };
+                        let named = mention_line(c.mentions);
+                    let named_class = if c.mentions >= 1 { "verdict cited mentions" } else { "verdict mentions" };
                         view! {
                             <p class=if c.cited { "verdict cited" } else { "verdict" }>{verdict}</p>
+                            <p class=named_class>{named}</p>
                         }
                     })}
                     {(history.len() > 1).then(|| view! {
@@ -4269,6 +4289,7 @@ fn CitationTracker(brief_id: String) -> impl IntoView {
                                             {if h.cited { "cited".to_string() }
                                              else { "not cited".to_string() }}
                                         </span>
+                                        <span class="vol">{format!("named {}×", h.mentions)}</span>
                                         <span class="count">{h.created_at}</span>
                                     </li>
                                 }).collect_view()}
@@ -4884,7 +4905,25 @@ fn BriefView(brief: Brief) -> impl IntoView {
             Some(text) => view! {
                 <section class="brief-block ai">
                     <h2>"Google's AI answer"</h2>
-                    <p class="ai-text">{text}</p>
+                    <p class="ai-text">{text.clone()}</p>
+                    {
+                        // Brands named in the answer: cited sources, ranking
+                        // pages, and the user's own site (loaded separately).
+                        let mut domains = brief.ai_sources.clone();
+                        domains.extend(brief.competitors.iter().map(|c| c.domain.clone()));
+                        let named = crate::aeo::mentions::brands_in(&text, &domains);
+                        (!named.is_empty()).then(|| view! {
+                            <div class="ai-sources ai-mentions">
+                                <h3>"Brands named in the answer"</h3>
+                                <p class="hint">"Counted in the answer text, inflected forms included (Netflix, Netflixa, Netflixie). Covers cited sources and ranking sites; check any other site below."</p>
+                                <ul>
+                                    {named.into_iter().map(|(b, n)| view! {
+                                        <li>{b}<span class="vol">{format!(" {n}×")}</span></li>
+                                    }).collect_view()}
+                                </ul>
+                            </div>
+                        })
+                    }
                     {(!brief.ai_sources.is_empty()).then(|| view! {
                         <div class="ai-sources">
                             <h3>"Cited sources"</h3>

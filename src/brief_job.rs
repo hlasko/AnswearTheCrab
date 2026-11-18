@@ -216,17 +216,19 @@ pub async fn build_brief(
         };
         let c = crate::aeo::check(&brief, &domain);
         let _ = sqlx::query(
-            "insert into citation_checks (brief_id, domain, cited, citation_rank, organic_rank)
-             values ($1, $2, $3, $4, $5)
+            "insert into citation_checks (brief_id, domain, cited, citation_rank, organic_rank, mentions)
+             values ($1, $2, $3, $4, $5, $6)
              on conflict (brief_id, domain) do update
                 set cited = excluded.cited, citation_rank = excluded.citation_rank,
-                    organic_rank = excluded.organic_rank, created_at = now()",
+                    organic_rank = excluded.organic_rank, mentions = excluded.mentions,
+                    created_at = now()",
         )
         .bind(job.brief_id)
         .bind(&c.domain)
         .bind(c.cited)
         .bind(c.citation_rank.map(|r| r as i32))
         .bind(c.organic_rank)
+        .bind(c.mentions as i32)
         .execute(pool)
         .await;
     }

@@ -1540,6 +1540,9 @@ pub struct CitationRecord {
     pub cited: bool,
     pub citation_rank: Option<i32>,
     pub organic_rank: Option<i32>,
+    /// Times the brand is named in the AI answer text.
+    #[serde(default)]
+    pub mentions: i32,
     pub created_at: String,
 }
 
