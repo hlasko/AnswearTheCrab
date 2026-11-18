@@ -97,6 +97,7 @@ impl Writer for OpenRouter {
         instruction: &str,
     ) -> anyhow::Result<String> {
         let system = "You are an editor. You are given a text and an instruction. \
+                      Keep the text in the language it is written in. \
                       Apply the instruction and nothing else: every sentence the \
                       instruction does not touch stays exactly as it was, including its \
                       wording, figures and sources. Return the complete revised text in \

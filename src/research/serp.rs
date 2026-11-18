@@ -143,7 +143,7 @@ impl SerpSource {
             "keyword": topic,
             "language_code": language,
             "location_code": crate::providers::dataforseo::location_code(country),
-            "depth": 10,
+            "depth": 20,
             // People Also Ask expands as you click: the SERP shows four
             // questions, and opening one reveals more beneath it. Measured on
             // "kredyt hipoteczny": click depth 1 gives 6 questions, 2 gives 9,
@@ -256,7 +256,9 @@ impl SerpSource {
                             }
                         }
                         Some("organic") => {
-                            if out.competitors.len() >= COMPETITORS {
+                            // Collect a wider pool; research() trims to
+                            // COMPETITORS after dropping off-language pages.
+                            if out.competitors.len() >= COMPETITORS * 2 {
                                 continue;
                             }
                             let Some(url) = item.get("url").and_then(Value::as_str) else {
@@ -428,6 +430,44 @@ impl SerpSource {
     }
 }
 
+fn is_google_redirect(url: &str) -> bool {
+    host_of(url).is_some_and(|h| h == "google.com" || h.ends_with(".google.com"))
+        && url.contains("/goto?")
+}
+
+/// Host without "www.", as the rest of the app stores domains.
+fn host_of(url: &str) -> Option<String> {
+    let rest = url.split("://").nth(1)?;
+    let host = rest.split(['/', '?', '#']).next()?.to_lowercase();
+    Some(host.trim_start_matches("www.").to_string()).filter(|h| !h.is_empty())
+}
+
+/// Follows Google's redirect hops (google.com -> www.google.com -> site)
+/// without fetching the destination page itself.
+async fn resolve_redirect(url: &str) -> Option<String> {
+    let no_follow = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .user_agent("Mozilla/5.0")
+        .build()
+        .ok()?;
+    let mut current = url.to_string();
+    for _ in 0..4 {
+        let resp = no_follow.get(&current).send().await.ok()?;
+        let next = resp
+            .headers()
+            .get(reqwest::header::LOCATION)?
+            .to_str()
+            .ok()?
+            .to_string();
+        if !is_google_redirect(&next) && !next.contains("google.com/goto") {
+            return Some(next);
+        }
+        current = next;
+    }
+    None
+}
+
 #[async_trait::async_trait]
 impl ResearchSource for SerpSource {
     fn name(&self) -> &'static str {
@@ -441,6 +481,48 @@ impl ResearchSource for SerpSource {
         country: &str,
     ) -> anyhow::Result<Findings> {
         let mut findings = self.serp(topic, language, country).await?;
+
+        // Google now hands some results out as google.com/goto redirects,
+        // which made every competitor read "google.com". Follow them to the
+        // real page so domains, parsing and citation checks see the site.
+        let resolved: Vec<(usize, Option<String>)> = stream::iter(
+            findings
+                .competitors
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| is_google_redirect(&c.url))
+                .map(|(i, c)| (i, c.url.clone()))
+                .collect::<Vec<_>>(),
+        )
+        .map(|(i, url)| async move { (i, resolve_redirect(&url).await) })
+        .buffer_unordered(8)
+        .collect()
+        .await;
+        for (i, real) in resolved {
+            if let Some(real) = real {
+                let c = &mut findings.competitors[i];
+                c.domain = host_of(&real).unwrap_or_else(|| c.domain.clone());
+                c.url = real;
+            }
+        }
+
+        // Keep the brief in the market's language: brand queries pull in
+        // Portuguese, Turkish and Russian pages whose headings then leaked
+        // into the brief and drafts.
+        let before = findings.competitors.len();
+        findings.competitors.retain(|c| {
+            let text = format!(
+                "{} {}",
+                c.title.as_deref().unwrap_or(""),
+                c.description.as_deref().unwrap_or("")
+            );
+            !super::lang::is_foreign(&text, language)
+        });
+        let dropped = before - findings.competitors.len();
+        if dropped > 0 {
+            tracing::info!("dropped {dropped} off-language results for `{topic}` ({language})");
+        }
+        findings.competitors.truncate(COMPETITORS);
 
         // Parse competitors in parallel. Failures are absorbed per page so one
         // unreadable site cannot cost us the whole brief.

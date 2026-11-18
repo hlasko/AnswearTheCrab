@@ -99,7 +99,14 @@ pub async fn build_brief(
                 .collect();
             let mut got = Vec::new();
             for q in qs {
-                match p.ask_perplexity(&q).await {
+                // Perplexity has no language field; without a hint, brand
+                // questions came back in whatever language its sources used.
+                let asked = format!(
+                    "{q}\n\n(Answer in {}, for a reader in {}.)",
+                    crate::domain::language_name(&job.language),
+                    job.country.to_uppercase()
+                );
+                match p.ask_perplexity(&asked).await {
                     Ok((answer, urls)) => {
                         let mut domains: Vec<String> = Vec::new();
                         for u in &urls {

@@ -8,6 +8,7 @@
 //! This mirrors `providers::SuggestionProvider`, which already proved the shape:
 //! YouTube and Bing were each a single file once the trait existed.
 
+pub mod lang;
 pub mod serp;
 
 use crate::domain::Competitor;

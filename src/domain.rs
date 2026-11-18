@@ -1837,7 +1837,9 @@ pub fn brief_prompt(b: &Brief) -> String {
     let mut p = String::new();
 
     p.push_str(&format!(
-        "Write an article in {} for the search query: \"{}\".\n\n",
+        "Write an article in {} for the search query: \"{}\". Every word of the output, \
+         headings included, must be in that language; if any material below is in \
+         another language, translate what you use and never copy it as is.\n\n",
         language_name(&b.language),
         b.topic
     ));
@@ -1996,7 +1998,9 @@ pub fn faq_prompt(b: &Brief) -> String {
     let mut p = String::new();
 
     p.push_str(&format!(
-        "Write a FAQ section in {} for the search query: \"{}\".\n\n",
+        "Write a FAQ section in {} for the search query: \"{}\". Every word of the output, \
+         questions included, must be in that language; translate any question below that \
+         is not.\n\n",
         language_name(&b.language),
         b.topic
     ));
