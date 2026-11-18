@@ -2922,6 +2922,13 @@ fn AppSidebar() -> impl IntoView {
                 </button>
             </div>
             <div id="sidebar-navigation" class="sidebar-navigation" class:is-open=move || open.get()>
+                <div class="sidebar-project">
+                    <div class="sidebar-project-head">
+                        <p class="sidebar-label">"Project"</p>
+                        <a class="sidebar-project-all" href="/projects">"All projects"</a>
+                    </div>
+                    <ProjectSwitcher/>
+                </div>
                 <nav class="site-nav sidebar-global-nav" aria-label="Workspace">
                     <p class="sidebar-label">"Workspace"</p>
                     {links.into_iter().map(|(href, label, path)| view! {
@@ -2943,19 +2950,18 @@ fn AppSidebar() -> impl IntoView {
                 </nav>
                 {move || results.get().map(|navigation| view! { <ResultNavigation navigation/> })}
                 <div class="sidebar-site">
-                    <a class="sidebar-label sidebar-label-link" href="/projects">"Projects"
-                        <span aria-hidden="true">" →"</span></a>
-                    <ProjectSwitcher/>
                     <p class="sidebar-label">"My site"</p>
                     <MySite/>
-                    <a class="sidebar-settings-btn" href="/settings">
-                        <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                </div>
+                <nav class="site-nav sidebar-global-nav sidebar-bottom-nav" aria-label="Settings">
+                    <a class="sidebar-settings-link" aria-current=move || (location.pathname.get() == "/settings").then_some("page") href="/settings">
+                        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                             <circle cx="12" cy="12" r="3"/>
                             <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h0a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h0a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v0a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
                         </svg>
                         <span>"Settings"</span>
                     </a>
-                </div>
+                </nav>
             </div>
         </aside>
     }
@@ -4605,10 +4611,9 @@ fn ProjectsPage() -> impl IntoView {
     }
 }
 
-/// Projects and API tokens.
+/// Settings of the active project: its name and API tokens.
 #[component]
 fn SettingsPage() -> impl IntoView {
-    let create = ServerAction::<CreateProject>::new();
     let rename = ServerAction::<RenameProject>::new();
     let mint = ServerAction::<CreateToken>::new();
     let revoke = ServerAction::<RevokeToken>::new();
@@ -4617,89 +4622,106 @@ fn SettingsPage() -> impl IntoView {
         move || (mint.version().get(), revoke.version().get()),
         |_| list_tokens(),
     );
+    let current = move || {
+        projects
+            .get()
+            .and_then(|r| r.ok())
+            .and_then(|ps| ps.into_iter().find(|p| p.current))
+    };
     view! {
-        <section class="result-head">
-            <h1>"Project settings"</h1>
-            <p class="meta">"Everything you research lives in a project. API tokens let another app use this backend for one project."</p>
-        </section>
+        <div class="settings-page">
+            <header class="settings-head">
+                <h1>"Settings"</h1>
+                <p class="meta">
+                    "For the project you have open. "
+                    <a href="/projects">"Switch or create projects"</a>
+                </p>
+            </header>
 
-        <section class="brief-block">
-            <h2>"Projects"</h2>
-            <Suspense fallback=|| ()>
-                {move || projects.get().and_then(|r| r.ok()).map(|ps| view! {
-                    <ul class="q-list">
-                        {ps.into_iter().map(|p| view! {
-                            <li>
-                                <span>{p.name.clone()}</span>
-                                <span class="vol">{p.role.clone()}</span>
-                                {p.current.then(|| view! { <span class="badge">"active"</span> })}
-                            </li>
-                        }).collect_view()}
-                    </ul>
-                })}
-            </Suspense>
-            <ActionForm action=rename attr:class="mysite-form">
-                <input type="text" name="name" class="domain-input" placeholder="Rename the active project" required/>
-                <button type="submit" class="brief-submit secondary">"Rename"</button>
-            </ActionForm>
-            <ActionForm action=create attr:class="mysite-form">
-                <input type="text" name="name" class="domain-input" placeholder="New project name" required/>
-                <button type="submit" class="brief-submit">"Create project"</button>
-            </ActionForm>
-            {move || [create.value().get().and_then(|r| r.err()), rename.value().get().and_then(|r| r.err())]
-                .into_iter().flatten().next().map(|e| view! { <p class="error">{e.to_string()}</p> })}
-        </section>
+            <section class="settings-card">
+                <div class="settings-card-head">
+                    <h2>"Project"</h2>
+                    <Suspense fallback=|| ()>
+                        {move || current().map(|p| view! { <span class="settings-chip">{p.role}</span> })}
+                    </Suspense>
+                </div>
+                <ActionForm action=rename attr:class="settings-row">
+                    <label class="settings-field">
+                        <span>"Name"</span>
+                        <Suspense fallback=|| view! { <input type="text" name="name" required/> }>
+                            {move || {
+                                let name = current().map(|p| p.name).unwrap_or_default();
+                                view! { <input type="text" name="name" value=name required maxlength="80"/> }
+                            }}
+                        </Suspense>
+                    </label>
+                    <button type="submit" class="settings-btn">"Save"</button>
+                </ActionForm>
+                {move || rename.value().get().and_then(|r| r.err()).map(|e| view! { <p class="error">{e.to_string()}</p> })}
+            </section>
 
-        <section class="brief-block">
-            <h2>"API tokens"</h2>
-            <p class="hint">
-                "Send as " <code>"Authorization: Bearer atp_..."</code> " to " <code>"/v1/..."</code>
-                ". A token acts in the active project only. API reference: "
-                <a href="/v1/openapi.yaml">"/v1/openapi.yaml"</a> "."
-            </p>
-            <ActionForm action=mint attr:class="mysite-form">
-                <input type="text" name="name" class="domain-input" placeholder="Token name, e.g. marketing app" required/>
-                <button type="submit" class="brief-submit">"Create token"</button>
-            </ActionForm>
-            {move || mint.value().get().map(|r| match r {
-                Ok(t) => view! {
-                    <div class="token-secret">
-                        <p><strong>"Copy this token now. It will not be shown again."</strong></p>
-                        <code class="token-value">{t.secret}</code>
-                    </div>
-                }.into_any(),
-                Err(e) => view! { <p class="error">{e.to_string()}</p> }.into_any(),
-            })}
-            <Suspense fallback=|| ()>
-                {move || tokens.get().map(|r| match r {
-                    Err(e) => view! { <p class="hint">{e.to_string()}</p> }.into_any(),
-                    Ok(ts) if ts.is_empty() => view! { <p class="empty">"No tokens yet."</p> }.into_any(),
-                    Ok(ts) => view! {
-                        <ul class="q-list">
-                            {ts.into_iter().map(|t| {
-                                let id = t.id.clone();
-                                view! {
-                                    <li class="with-action">
-                                        <span>{t.name.clone()} " " <code>{format!("{}…", t.prefix)}</code></span>
-                                        <span class="vol">{t.last_used_at.clone().map(|u| format!("used {}", &u[..10.min(u.len())])).unwrap_or_else(|| "never used".into())}</span>
-                                        {if t.revoked {
-                                            view! { <span class="badge">"revoked"</span> }.into_any()
-                                        } else {
-                                            view! {
-                                                <ActionForm action=revoke attr:class="rerun-form">
-                                                    <input type="hidden" name="id" value=id/>
-                                                    <button type="submit" class="rerun">"Revoke"</button>
-                                                </ActionForm>
-                                            }.into_any()
-                                        }}
-                                    </li>
-                                }
-                            }).collect_view()}
-                        </ul>
+            <section class="settings-card">
+                <div class="settings-card-head">
+                    <h2>"API tokens"</h2>
+                    <a class="settings-aside" href="/v1/openapi.yaml">"API reference"</a>
+                </div>
+                <p class="settings-hint">
+                    "Send as " <code>"Authorization: Bearer atp_…"</code>
+                    ". A token works only in this project."
+                </p>
+                <ActionForm action=mint attr:class="settings-row">
+                    <label class="settings-field">
+                        <span>"New token"</span>
+                        <input type="text" name="name" placeholder="e.g. marketing app" required/>
+                    </label>
+                    <button type="submit" class="settings-btn primary">"Create token"</button>
+                </ActionForm>
+                {move || mint.value().get().map(|r| match r {
+                    Ok(t) => view! {
+                        <div class="token-secret">
+                            <p><strong>"Copy this token now. It will not be shown again."</strong></p>
+                            <code class="token-value">{t.secret}</code>
+                        </div>
                     }.into_any(),
+                    Err(e) => view! { <p class="error">{e.to_string()}</p> }.into_any(),
                 })}
-            </Suspense>
-        </section>
+                <Suspense fallback=|| ()>
+                    {move || tokens.get().map(|r| match r {
+                        Err(e) => view! { <p class="settings-hint">{e.to_string()}</p> }.into_any(),
+                        Ok(ts) if ts.is_empty() => view! { <p class="settings-empty">"No tokens yet."</p> }.into_any(),
+                        Ok(ts) => view! {
+                            <ul class="token-list">
+                                {ts.into_iter().map(|t| {
+                                    let id = t.id.clone();
+                                    let used = t.last_used_at.clone()
+                                        .map(|u| format!("used {}", &u[..10.min(u.len())]))
+                                        .unwrap_or_else(|| "never used".into());
+                                    view! {
+                                        <li class:is-revoked=t.revoked>
+                                            <div class="token-main">
+                                                <strong>{t.name.clone()}</strong>
+                                                <code>{format!("{}…", t.prefix)}</code>
+                                            </div>
+                                            <span class="token-used">{used}</span>
+                                            {if t.revoked {
+                                                view! { <span class="settings-chip">"revoked"</span> }.into_any()
+                                            } else {
+                                                view! {
+                                                    <ActionForm action=revoke>
+                                                        <input type="hidden" name="id" value=id/>
+                                                        <button type="submit" class="settings-btn danger">"Revoke"</button>
+                                                    </ActionForm>
+                                                }.into_any()
+                                            }}
+                                        </li>
+                                    }
+                                }).collect_view()}
+                            </ul>
+                        }.into_any(),
+                    })}
+                </Suspense>
+            </section>
+        </div>
     }
 }
 
