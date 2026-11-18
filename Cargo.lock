@@ -200,6 +200,7 @@ dependencies = [
  "leptos_router",
  "rand 0.8.8",
  "reqwest",
+ "send_wrapper",
  "serde",
  "serde_json",
  "sha2",
@@ -212,6 +213,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "wasm-bindgen",
+ "wasm-bindgen-futures",
  "web-sys",
 ]
 

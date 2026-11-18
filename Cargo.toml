@@ -54,7 +54,12 @@ web-sys = { version = "0.3", optional = true, features = [
     "HtmlImageElement", "CanvasRenderingContext2d", "Blob", "BlobPropertyBag",
     "Url", "Window", "XmlSerializer", "NodeList", "Node", "HtmlInputElement",
     "HtmlTextAreaElement", "Storage",
+    "DomRect", "CssStyleDeclaration", "ImageData", "Path2d", "MediaQueryList",
+    "Event", "EventTarget", "MouseEvent", "PointerEvent", "KeyboardEvent", "HtmlLinkElement",
+    "HtmlHeadElement", "DomStringMap", "Location", "UrlSearchParams", "History",
 ] }
+wasm-bindgen-futures = { version = "0.4", optional = true }
+send_wrapper = { version = "0.6", optional = true }
 
 [features]
 default = ["ssr"]
@@ -64,6 +69,8 @@ hydrate = [
     "dep:wasm-bindgen",
     "dep:web-sys",
     "dep:js-sys",
+    "dep:wasm-bindgen-futures",
+    "dep:send_wrapper",
 ]
 ssr = [
     "dep:axum",

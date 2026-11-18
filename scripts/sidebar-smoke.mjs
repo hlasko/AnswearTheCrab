@@ -44,8 +44,8 @@ try {
     }
   };
 
-  await page.goto(base, { waitUntil: 'networkidle' });
-  await active('/');
+  await page.goto(base + '/research', { waitUntil: 'networkidle' });
+  await active('/research');
   await page.evaluate(() => { window.sidebarNavigationMarker = 'retained'; });
   assert.ok(await sidebar.isVisible());
   assert.equal(await toggle.isVisible(), false);
@@ -55,7 +55,7 @@ try {
   assert.ok(sidebarBox.width >= 200 && sidebarBox.width <= 320);
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
   await screenshot('desktop-home');
-  for (const [label, href] of [['Content briefs', '/briefs'], ['Keyword gap', '/gap'], ['YouTube', '/youtube'], ['Pages', '/pages'], ['Radar', '/radar'], ['Research', '/']]) {
+  for (const [label, href] of [['Content briefs', '/briefs'], ['Keyword gap', '/gap'], ['YouTube', '/youtube'], ['Pages', '/pages'], ['Radar', '/radar'], ['Research', '/research']]) {
     await primary.getByRole('link', { name: label, exact: true }).click();
     await page.waitForURL(url => url.pathname === href);
     await active(href);
@@ -76,7 +76,7 @@ try {
 
   const resultPath = '/search/77777777-7777-4777-8777-777777777777';
   await page.goto(base + resultPath, { waitUntil: 'networkidle' });
-  await active('/');
+  await active('/research');
   await page.getByRole('tab', { name: /^Questions/ }).waitFor();
   assert.equal(await page.locator('.wheel:visible').count(), 1);
   await screenshot('desktop-result');

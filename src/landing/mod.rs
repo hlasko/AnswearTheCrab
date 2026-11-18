@@ -101,7 +101,7 @@ fn media_signal(q: &'static str) -> RwSignal<bool> {
 #[component]
 fn Wordmark(#[prop(default = 22)] size: u32) -> impl IntoView {
     view! {
-        <a class="wm" href="/welcome" style=format!("font-size:{size}px") aria-label="monoask, strona główna">
+        <a class="wm" href="/" style=format!("font-size:{size}px") aria-label="monoask, strona główna">
             "monoask"<span class="wm__caret" aria-hidden="true"></span>
         </a>
     }

@@ -332,7 +332,8 @@ pub async fn resolve(state: &AuthState, headers: &HeaderMap) -> anyhow::Result<O
 /// Paths reachable without signing in (Clerk mode): the sign-in page,
 /// static assets and the health check.
 fn is_public(path: &str) -> bool {
-    path == "/sign-in"
+    path == "/"
+        || path == "/sign-in"
         || path == "/sign-out"
         || path == "/welcome"
         || path == "/api/auth_info"
@@ -360,7 +361,7 @@ pub async fn middleware(State(state): State<AuthState>, mut req: Request, next: 
             } else {
                 // Signed-out visitors land on the product page, which
                 // carries the sign-in button.
-                axum::response::Redirect::to("/welcome").into_response()
+                axum::response::Redirect::to("/").into_response()
             }
         }
         Err(e) => {

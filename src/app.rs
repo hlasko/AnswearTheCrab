@@ -1575,7 +1575,7 @@ pub async fn switch_project(id: String) -> Result<(), ServerFnError> {
         return Err(ServerFnError::new("not found"));
     }
     set_project_cookie(pid);
-    leptos_axum::redirect("/");
+    leptos_axum::redirect("/research");
     Ok(())
 }
 
@@ -1619,7 +1619,7 @@ pub async fn create_project(name: String, domain: Option<String>) -> Result<(), 
         set_project_cookie(pid);
     }
     // Straight into the new, empty project.
-    leptos_axum::redirect("/");
+    leptos_axum::redirect("/research");
     Ok(())
 }
 
@@ -2733,7 +2733,8 @@ pub fn App() -> impl IntoView {
         <Router>
             <Shell>
                 <Routes fallback=|| view! { <p class="empty">"Page not found."</p> }.into_view()>
-                    <Route path=StaticSegment("") view=HomePage/>
+                    <Route path=StaticSegment("") view=LandingPage/>
+                    <Route path=StaticSegment("research") view=HomePage/>
                     <Route path=(StaticSegment("search"), ParamSegment("id")) view=SearchPage/>
                     <Route path=StaticSegment("briefs") view=BriefsPage/>
                     <Route path=StaticSegment("gap") view=GapPage/>
@@ -2757,7 +2758,7 @@ pub fn App() -> impl IntoView {
 #[component]
 fn Shell(children: Children) -> impl IntoView {
     let location = use_location();
-    let public = move || matches!(location.pathname.get().as_str(), "/welcome" | "/sign-in" | "/sign-out" | "/projects");
+    let public = move || matches!(location.pathname.get().as_str(), "/" | "/welcome" | "/sign-in" | "/sign-out" | "/projects");
     let content = children();
     view! {
         <div class="app-layout" class:is-public=public>
@@ -2838,7 +2839,7 @@ fn AppSidebar() -> impl IntoView {
     }
     let links = [
         (
-            "/",
+            "/research",
             "Research",
             "M10 3a7 7 0 1 0 0 14 7 7 0 0 0 0-14M15 15l6 6",
         ),
@@ -2866,7 +2867,7 @@ fn AppSidebar() -> impl IntoView {
                 }
             }>
             <div class="sidebar-brand-row">
-                <a class="sidebar-brand" href="/" on:click=move |_| close_sidebar(open, true)>
+                <a class="sidebar-brand" href="/research" on:click=move |_| close_sidebar(open, true)>
                     <span aria-hidden="true">"🦀"</span><span>"answer the crab"</span>
                 </a>
                 <button id="sidebar-menu-toggle" class="sidebar-menu-toggle" type="button"
@@ -2889,7 +2890,7 @@ fn AppSidebar() -> impl IntoView {
                         <a href=href aria-current=move || {
                             let pathname = location.pathname.get();
                             let active = match href {
-                                "/" => pathname == "/" || pathname.starts_with("/search/"),
+                                "/research" => pathname == "/research" || pathname.starts_with("/search/"),
                                 "/briefs" => pathname == "/briefs" || pathname.starts_with("/brief/"),
                                 _ => pathname == href || pathname.starts_with(&format!("{href}/")),
                             };
@@ -2914,7 +2915,7 @@ fn AppSidebar() -> impl IntoView {
                         </svg>
                         <span>"Settings"</span>
                     </a>
-                    <a href="/welcome">
+                    <a href="/">
                         <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
                             <path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M10 21v-6h4v6"/>
                         </svg>
@@ -3198,7 +3199,7 @@ fn ResultView(result: SearchResult) -> impl IntoView {
         // status beside it, one quiet line of facts under it, and the actions
         // on the right of the title row.
         <section class="result-head">
-            <a class="back-link" href="/">"← Back to research"</a>
+            <a class="back-link" href="/research">"← Back to research"</a>
             <div class="head-row">
                 <div class="head-title">
                     <div class="title-row">
@@ -4526,9 +4527,9 @@ fn ProjectsPage() -> impl IntoView {
         <div class="projects-page">
             <header class="projects-head">
                 <div class="projects-topbar">
-                    <a class="landing-brand" href="/welcome"><span aria-hidden="true">"🦀"</span>" answer the crab"</a>
+                    <a class="landing-brand" href="/"><span aria-hidden="true">"🦀"</span>" answer the crab"</a>
                     <nav class="projects-topnav">
-                        <a href="/welcome">"Home page"</a>
+                        <a href="/">"Home page"</a>
                         <SignOutLink/>
                     </nav>
                 </div>
@@ -4702,7 +4703,7 @@ fn SignInPage() -> impl IntoView {
     let info = Resource::new(|| (), |_| auth_info());
     view! {
         <section class="signin-card">
-            <a class="landing-brand" href="/welcome"><span aria-hidden="true">"🦀"</span>" answer the crab"</a>
+            <a class="landing-brand" href="/"><span aria-hidden="true">"🦀"</span>" answer the crab"</a>
             <h1>"Sign in"</h1>
             <Suspense fallback=|| ()>
                 {move || info.get().and_then(|r| r.ok()).map(|i| match (i.clerk, i.publishable_key) {
@@ -4721,7 +4722,7 @@ fn SignInPage() -> impl IntoView {
                     }.into_any(),
                     _ => view! {
                         <p class="meta">"Sign-in is off on this instance (AUTH_MODE=none). You are the local user."</p>
-                        <a href="/">"Go to research"</a>
+                        <a href="/research">"Go to research"</a>
                     }.into_any(),
                 })}
             </Suspense>
@@ -4755,9 +4756,9 @@ fn SignOutPage() -> impl IntoView {
     let info = Resource::new(|| (), |_| auth_info());
     view! {
         <section class="signin-card">
-            <a class="landing-brand" href="/welcome"><span aria-hidden="true">"🦀"</span>" answer the crab"</a>
+            <a class="landing-brand" href="/"><span aria-hidden="true">"🦀"</span>" answer the crab"</a>
             <h1>"Signing out…"</h1>
-            <p class="meta"><a href="/welcome">"Go to the home page"</a></p>
+            <p class="meta"><a href="/">"Go to the home page"</a></p>
             <Suspense fallback=|| ()>
                 {move || info.get().and_then(|r| r.ok()).map(|i| match (i.clerk, i.publishable_key) {
                     (true, Some(key)) => view! {
