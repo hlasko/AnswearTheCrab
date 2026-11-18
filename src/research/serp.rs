@@ -453,7 +453,17 @@ async fn resolve_redirect(url: &str) -> Option<String> {
         .ok()?;
     let mut current = url.to_string();
     for _ in 0..4 {
-        let resp = no_follow.get(&current).send().await.ok()?;
+        let resp = match no_follow.get(&current).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::debug!("redirect hop failed: {e}");
+                return None;
+            }
+        };
+        if !resp.status().is_redirection() {
+            tracing::debug!("redirect hop returned {}", resp.status());
+            return None;
+        }
         let next = resp
             .headers()
             .get(reqwest::header::LOCATION)?
@@ -494,8 +504,24 @@ impl ResearchSource for SerpSource {
                 .map(|(i, c)| (i, c.url.clone()))
                 .collect::<Vec<_>>(),
         )
-        .map(|(i, url)| async move { (i, resolve_redirect(&url).await) })
-        .buffer_unordered(8)
+        .map(|(i, url)| async move {
+            // Google throttles bursts of /goto hits, so retry with a pause.
+            let mut got = None;
+            for attempt in 0..3u64 {
+                if attempt > 0 {
+                    tokio::time::sleep(Duration::from_millis(700 * attempt)).await;
+                }
+                got = resolve_redirect(&url).await;
+                if got.is_some() {
+                    break;
+                }
+            }
+            if got.is_none() {
+                tracing::warn!("could not resolve google redirect {}", &url[..url.len().min(80)]);
+            }
+            (i, got)
+        })
+        .buffer_unordered(2)
         .collect()
         .await;
         for (i, real) in resolved {
