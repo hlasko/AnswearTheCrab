@@ -23,6 +23,11 @@ const COMPETITORS: usize = 8;
 /// Parsing a page is slow (seconds) and the endpoint is rate-sensitive.
 const PARSE_CONCURRENCY: usize = 4;
 
+/// Pauses (seconds) before each retry when the AI overview is missing.
+/// Two retries cost at most $0.004 more and add up to ~15 s to a brief that
+/// already takes about a minute.
+const AIO_RETRY_WAITS: [u64; 2] = [4, 10];
+
 #[derive(Clone)]
 pub struct SerpSource {
     client: reqwest::Client,
@@ -96,8 +101,45 @@ impl SerpSource {
     }
 
     /// Fetches the SERP and pulls out everything except page structure.
+    /// [`Self::serp_once`] with retries for the AI overview.
+    ///
+    /// Google renders the AI overview non-deterministically: the same query
+    /// can come back with it, without it, or with only an empty async slot.
+    /// "fajny film na wieczor" had none in a brief and then had one in five of
+    /// five direct calls minutes later. So a missing overview is retried, with
+    /// a pause and `load_async_ai_overview` so DataForSEO waits for the
+    /// late-loading block. The parameter is refunded when nothing is delivered.
     async fn serp(&self, topic: &str, language: &str, country: &str) -> anyhow::Result<Findings> {
-        let body = json!([{
+        let mut findings = self.serp_once(topic, language, country, false).await?;
+        for (attempt, wait) in AIO_RETRY_WAITS.iter().enumerate() {
+            if findings.ai_overview.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(*wait)).await;
+            match self.serp_once(topic, language, country, true).await {
+                Ok(retry) if retry.ai_overview.is_some() => {
+                    tracing::info!(
+                        "ai overview for `{topic}` arrived on retry {}",
+                        attempt + 1
+                    );
+                    findings.ai_overview = retry.ai_overview;
+                    findings.ai_sources = retry.ai_sources;
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!("ai overview retry for `{topic}` failed: {e}"),
+            }
+        }
+        Ok(findings)
+    }
+
+    async fn serp_once(
+        &self,
+        topic: &str,
+        language: &str,
+        country: &str,
+        wait_for_ai: bool,
+    ) -> anyhow::Result<Findings> {
+        let mut body = json!([{
             "keyword": topic,
             "language_code": language,
             "location_code": crate::providers::dataforseo::location_code(country),
@@ -125,6 +167,9 @@ impl SerpSource {
             // the answer has to be ours to be quotable.
             "people_also_ask_click_depth": 4,
         }]);
+        if wait_for_ai {
+            body[0]["load_async_ai_overview"] = json!(true);
+        }
         let value = self
             .post("/v3/serp/google/organic/live/advanced", body)
             .await?;

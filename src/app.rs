@@ -3774,6 +3774,33 @@ fn LightPanel(id: String, running: bool) -> impl IntoView {
     }
 }
 
+/// Re-researches a brief's topic as a new brief and opens it. Used when the
+/// AI overview did not show up, since Google renders it inconsistently.
+#[component]
+fn RetryBrief(topic: String, market: String) -> impl IntoView {
+    let action = ServerAction::<CreateBriefs>::new();
+    #[cfg(feature = "hydrate")]
+    Effect::new(move |_| {
+        if let Some(Ok(id)) = action.value().get() {
+            if !id.is_empty() {
+                let nav = leptos_router::hooks::use_navigate();
+                nav(&format!("/brief/{id}"), Default::default());
+            }
+        }
+    });
+    view! {
+        <ActionForm action=action attr:class="rerun-form">
+            <input type="hidden" name="topics" value=topic/>
+            <input type="hidden" name="market" value=market/>
+            <input type="hidden" name="search_id" value=""/>
+            <input type="hidden" name="stay" value="1"/>
+            <button type="submit" class="rerun" disabled=move || action.pending().get()>
+                {move || if action.pending().get() { "Queuing..." } else { "Try again" }}
+            </button>
+        </ActionForm>
+    }
+}
+
 #[component]
 fn RerunButton(id: String) -> impl IntoView {
     let rerun = ServerAction::<RerunSearch>::new();
@@ -4874,9 +4901,12 @@ fn BriefView(brief: Brief) -> impl IntoView {
                 <section class="brief-block muted">
                     <h2>"No AI answer"</h2>
                     <p class="hint">
-                        "Google shows no AI overview for this topic. That is common for shopping \
-                         and brand queries, and means classic ranking still decides visibility here."
+                        "Google did not show an AI overview when this brief was fetched (tried 3 times). \
+                         Google shows it inconsistently, so it may appear on another try. Without one, \
+                         classic ranking decides visibility here."
                     </p>
+                    <RetryBrief topic=brief.topic.clone()
+                        market=format!("{}-{}", brief.language, brief.country)/>
                 </section>
             }.into_any(),
             None => ().into_any(),
