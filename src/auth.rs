@@ -333,6 +333,9 @@ pub async fn resolve(state: &AuthState, headers: &HeaderMap) -> anyhow::Result<O
 /// static assets and the health check.
 fn is_public(path: &str) -> bool {
     path == "/sign-in"
+        || path == "/welcome"
+        || path == "/api/auth_info"
+        || path.starts_with("/api/auth_info")
         || path == "/healthz"
         || path.starts_with("/pkg/")
         || path.starts_with("/v1/openapi")
@@ -354,7 +357,9 @@ pub async fn middleware(State(state): State<AuthState>, mut req: Request, next: 
             if path.starts_with("/v1/") || path.starts_with("/api/") || path.starts_with("/export/") {
                 (StatusCode::UNAUTHORIZED, "sign in or send an API token").into_response()
             } else {
-                axum::response::Redirect::to("/sign-in").into_response()
+                // Signed-out visitors land on the product page, which
+                // carries the sign-in button.
+                axum::response::Redirect::to("/welcome").into_response()
             }
         }
         Err(e) => {

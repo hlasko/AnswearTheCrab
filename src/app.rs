@@ -2704,9 +2704,7 @@ pub fn App() -> impl IntoView {
         <Stylesheet id="leptos" href="/pkg/atp.css"/>
         <Title text="Answer the Crab - keyword question explorer"/>
         <Router>
-            <div class="app-layout">
-            <AppSidebar/>
-            <main class="app-main" id="main-content" tabindex="-1">
+            <Shell>
                 <Routes fallback=|| view! { <p class="empty">"Page not found."</p> }.into_view()>
                     <Route path=StaticSegment("") view=HomePage/>
                     <Route path=(StaticSegment("search"), ParamSegment("id")) view=SearchPage/>
@@ -2718,10 +2716,111 @@ pub fn App() -> impl IntoView {
                     <Route path=(StaticSegment("brief"), ParamSegment("id")) view=BriefPage/>
                     <Route path=StaticSegment("settings") view=SettingsPage/>
                     <Route path=StaticSegment("sign-in") view=SignInPage/>
+                    <Route path=StaticSegment("welcome") view=LandingPage/>
                 </Routes>
-            </main>
-            </div>
+            </Shell>
         </Router>
+    }
+}
+
+/// Public pages (landing, sign-in) are full-bleed; the workspace keeps the
+/// sidebar layout.
+#[component]
+fn Shell(children: Children) -> impl IntoView {
+    let location = use_location();
+    let public = move || matches!(location.pathname.get().as_str(), "/welcome" | "/sign-in");
+    let content = children();
+    view! {
+        <div class="app-layout" class:is-public=public>
+            {move || (!public()).then(|| view! { <AppSidebar/> })}
+            <main class="app-main" id="main-content" tabindex="-1">{content}</main>
+        </div>
+    }
+}
+
+/// Where to send someone who wants in: Clerk's sign-in when it is on,
+/// straight into the workspace when auth is off.
+fn enter_href(clerk: bool) -> &'static str {
+    if clerk { "/sign-in" } else { "/" }
+}
+
+/// Public product page with the way in.
+#[component]
+fn LandingPage() -> impl IntoView {
+    let info = Resource::new(|| (), |_| auth_info());
+    let cta = move |label: &'static str, class: &'static str| {
+        view! {
+            <Suspense fallback=move || view! { <a class=class href="/sign-in">{label}</a> }>
+                {move || {
+                    let clerk = info.get().and_then(|r| r.ok()).is_some_and(|i| i.clerk);
+                    view! { <a class=class href=enter_href(clerk)>{label}</a> }
+                }}
+            </Suspense>
+        }
+    };
+    view! {
+        <div class="landing">
+            <header class="landing-nav">
+                <a class="landing-brand" href="/welcome"><span aria-hidden="true">"🦀"</span>" answer the crab"</a>
+                <nav>
+                    <a href="#how">"How it works"</a>
+                    <a href="#api">"API"</a>
+                    {cta("Sign in", "landing-link")}
+                </nav>
+            </header>
+
+            <section class="landing-hero">
+                <p class="landing-eyebrow">"Keyword questions · AI answers · content briefs"</p>
+                <h1>"See every question people ask. Then write the page AI quotes."</h1>
+                <p class="landing-sub">
+                    "Type a topic. Get the questions, comparisons and long-tail phrases from Google, \
+                     YouTube, Bing and Perplexity, with search and AI volume. Turn the best ones into \
+                     briefs built from what already ranks and what Google's AI already says."
+                </p>
+                <div class="landing-actions">
+                    {cta("Get started", "landing-cta")}
+                    <a class="landing-secondary" href="#how">"See how it works"</a>
+                </div>
+                <div class="landing-wheel" aria-hidden="true">
+                    <span style="--a:0deg">"jak"</span><span style="--a:45deg">"czy"</span>
+                    <span style="--a:90deg">"dlaczego"</span><span style="--a:135deg">"ile"</span>
+                    <span style="--a:180deg">"vs"</span><span style="--a:225deg">"dla"</span>
+                    <span style="--a:270deg">"gdzie"</span><span style="--a:315deg">"kiedy"</span>
+                    <b>"pompa ciepła"</b>
+                </div>
+            </section>
+
+            <section class="landing-steps" id="how">
+                <article>
+                    <span class="landing-num">"1"</span>
+                    <h3>"Research"</h3>
+                    <p>"Questions, prepositions, comparisons and A–Z, with Google and AI search volume. Light mode for a quick, cheap pass."</p>
+                </article>
+                <article>
+                    <span class="landing-num">"2"</span>
+                    <h3>"Brief"</h3>
+                    <p>"People Also Ask sorted by demand, the AI overview and who it cites, what ranking pages cover. Kept in your market's language."</p>
+                </article>
+                <article>
+                    <span class="landing-num">"3"</span>
+                    <h3>"Write and track"</h3>
+                    <p>"Drafts and FAQ from the brief, then watch whether your site is cited or named in AI answers over time."</p>
+                </article>
+            </section>
+
+            <section class="landing-api" id="api">
+                <div>
+                    <h2>"Use it from your own app"</h2>
+                    <p>"Every project gets API tokens. Start a search, poll for the result, build your own UI on top."</p>
+                </div>
+                <pre><code>"curl -X POST /v1/searches \\\n  -H 'Authorization: Bearer atp_…' \\\n  -d '{\"keyword\":\"pompa ciepła\",\"market\":\"pl-pl\"}'"</code></pre>
+            </section>
+
+            <footer class="landing-foot">
+                {cta("Sign in", "landing-link")}
+                <a class="landing-link" href="/v1/openapi.yaml">"API reference"</a>
+            </footer>
+        </div>
     }
 }
 
@@ -4537,7 +4636,8 @@ fn SettingsPage() -> impl IntoView {
 fn SignInPage() -> impl IntoView {
     let info = Resource::new(|| (), |_| auth_info());
     view! {
-        <section class="result-head">
+        <section class="signin-card">
+            <a class="landing-brand" href="/welcome"><span aria-hidden="true">"🦀"</span>" answer the crab"</a>
             <h1>"Sign in"</h1>
             <Suspense fallback=|| ()>
                 {move || info.get().and_then(|r| r.ok()).map(|i| match (i.clerk, i.publishable_key) {
