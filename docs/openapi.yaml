@@ -83,7 +83,7 @@ paths:
       requestBody:
         content:
           application/json:
-            schema: { type: object, required: [name], properties: { name: { type: string } } }
+            schema: { type: object, required: [name], properties: { name: { type: string }, domain: { type: string, description: "Optional site, e.g. kawa.pl" } } }
       responses: { "201": { description: Created } }
   /v1/tokens:
     get:

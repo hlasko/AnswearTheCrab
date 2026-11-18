@@ -1592,13 +1592,30 @@ fn set_project_cookie(pid: uuid::Uuid) {
 }
 
 #[server(CreateProject, "/api")]
-pub async fn create_project(name: String) -> Result<(), ServerFnError> {
+pub async fn create_project(name: String, domain: Option<String>) -> Result<(), ServerFnError> {
     let st = ssr::state()?;
     let ctx = ssr::ctx()?;
+    // Check the optional site before creating anything, so a typo does not
+    // leave a half-made project behind.
+    let d = crate::aeo::normalise_domain(domain.as_deref().unwrap_or(""));
+    if !d.is_empty() && !d.contains('.') {
+        return Err(ServerFnError::new("enter a domain, for example kawa.pl"));
+    }
     let p = crate::projects::create(&st.pool, &ctx, &name)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?;
     if let Ok(pid) = uuid::Uuid::parse_str(&p.id) {
+        if !d.is_empty() {
+            sqlx::query(
+                "insert into project_settings (project_id, key, value) values ($1, 'domain', $2)
+                 on conflict (project_id, key) do update set value = excluded.value, updated_at = now()",
+            )
+            .bind(pid)
+            .bind(&d)
+            .execute(&st.pool)
+            .await
+            .map_err(|e| ServerFnError::new(e.to_string()))?;
+        }
         set_project_cookie(pid);
     }
     // Straight into the new, empty project.
@@ -2950,7 +2967,6 @@ fn AppSidebar() -> impl IntoView {
                 </nav>
                 {move || results.get().map(|navigation| view! { <ResultNavigation navigation/> })}
                 <div class="sidebar-site">
-                    <p class="sidebar-label">"My site"</p>
                     <MySite/>
                 </div>
                 <nav class="site-nav sidebar-global-nav sidebar-bottom-nav" aria-label="Settings">
@@ -4570,7 +4586,8 @@ fn ProjectsPage() -> impl IntoView {
                 <p class="meta">"Each project keeps its own searches, briefs, drafts, domain and API tokens."</p>
             </header>
             <ActionForm action=create attr:class="project-new">
-                <input type="text" name="name" class="domain-input" placeholder="New project, e.g. client name" required maxlength="80"/>
+                <input type="text" name="name" class="domain-input" placeholder="Project name, e.g. client" required maxlength="80" aria-label="Project name"/>
+                <input type="text" name="domain" class="domain-input project-new-site" placeholder="Site, e.g. kawa.pl (optional)" autocomplete="off" aria-label="Site domain (optional)"/>
                 <button type="submit" class="brief-submit">"Create and open"</button>
             </ActionForm>
             {move || create.value().get().and_then(|r| r.err()).map(|e| view! { <p class="error">{e.to_string()}</p> })}
@@ -4587,6 +4604,9 @@ fn ProjectsPage() -> impl IntoView {
                                             <h2>{p.name.clone()}</h2>
                                             {p.current.then(|| view! { <span class="badge">"open now"</span> })}
                                         </div>
+                                        {p.domain.clone().map(|d| view! {
+                                            <p class="project-site"><span class="mysite-dot"></span>{d}</p>
+                                        })}
                                         <p class="project-stats">
                                             <span><b>{p.searches}</b>" searches"</span>
                                             <span><b>{p.briefs}</b>" briefs"</span>
@@ -4801,10 +4821,14 @@ fn MySite() -> impl IntoView {
                     }.into_any()
                 } else {
                     view! {
-                        <button class="mysite" title="The site you are optimising. Click to change."
+                        <button class="mysite has-tip" aria-describedby="mysite-tip"
                                 on:click=move |_| editing.set(true)>
                             <span class="mysite-dot"></span>
                             {d}
+                            <span class="mysite-tip" id="mysite-tip" role="tooltip">
+                                <strong>"My site"</strong>
+                                "The site this project optimises. Used to spot your pages in results and AI answers. Click to change."
+                            </span>
                         </button>
                     }.into_any()
                 }

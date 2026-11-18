@@ -2452,6 +2452,7 @@ pub struct ProjectCard {
     pub briefs: i64,
     pub drafts: i64,
     pub last_activity: Option<String>,
+    pub domain: Option<String>,
 }
 
 /// An API token, without its secret.

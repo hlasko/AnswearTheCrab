@@ -121,12 +121,36 @@ struct NameBody {
     name: String,
 }
 
+#[derive(Deserialize)]
+struct NewProjectBody {
+    name: String,
+    #[serde(default)]
+    domain: Option<String>,
+}
+
 async fn create_project(
     State(st): State<AppState>,
     axum::Extension(ctx): axum::Extension<AuthCtx>,
-    Json(b): Json<NameBody>,
+    Json(b): Json<NewProjectBody>,
 ) -> ApiResult {
+    let d = crate::aeo::normalise_domain(b.domain.as_deref().unwrap_or(""));
+    if !d.is_empty() && !d.contains('.') {
+        return Err(anyhow::anyhow!("enter a domain, for example kawa.pl").into());
+    }
     let p = crate::projects::create(&st.pool, &ctx, &b.name).await?;
+    if !d.is_empty() {
+        if let Ok(pid) = uuid::Uuid::parse_str(&p.id) {
+            sqlx::query(
+                "insert into project_settings (project_id, key, value) values ($1, 'domain', $2)
+                 on conflict (project_id, key) do update set value = excluded.value, updated_at = now()",
+            )
+            .bind(pid)
+            .bind(&d)
+            .execute(&st.pool)
+            .await
+            .map_err(anyhow::Error::from)?;
+        }
+    }
     Ok((StatusCode::CREATED, Json(p)).into_response())
 }
 

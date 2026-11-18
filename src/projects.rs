@@ -20,13 +20,15 @@ fn user_of(ctx: &AuthCtx) -> anyhow::Result<Uuid> {
 pub async fn cards(pool: &PgPool, ctx: &AuthCtx) -> anyhow::Result<Vec<crate::domain::ProjectCard>> {
     let base = list(pool, ctx).await?;
     let ids: Vec<Uuid> = base.iter().filter_map(|p| Uuid::parse_str(&p.id).ok()).collect();
-    let rows: Vec<(Uuid, i64, i64, i64, Option<chrono::DateTime<chrono::Utc>>)> = sqlx::query_as(
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(Uuid, i64, i64, i64, Option<chrono::DateTime<chrono::Utc>>, Option<String>)> = sqlx::query_as(
         "select p.id,
                 (select count(*) from searches s where s.project_id = p.id),
                 (select count(*) from briefs b where b.project_id = p.id),
                 (select count(*) from drafts d join briefs b on b.id = d.brief_id where b.project_id = p.id),
                 greatest((select max(created_at) from searches s where s.project_id = p.id),
-                         (select max(created_at) from briefs b where b.project_id = p.id))
+                         (select max(created_at) from briefs b where b.project_id = p.id)),
+                (select value from project_settings ps where ps.project_id = p.id and ps.key = 'domain')
            from projects p where p.id = any($1)",
     )
     .bind(&ids)
@@ -40,6 +42,7 @@ pub async fn cards(pool: &PgPool, ctx: &AuthCtx) -> anyhow::Result<Vec<crate::do
                 searches: r.map_or(0, |r| r.1),
                 briefs: r.map_or(0, |r| r.2),
                 drafts: r.map_or(0, |r| r.3),
+                domain: r.and_then(|r| r.5.clone()),
                 last_activity: r.and_then(|r| r.4).map(|t| t.format("%Y-%m-%d").to_string()),
                 id: p.id,
                 name: p.name,
