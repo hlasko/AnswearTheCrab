@@ -1999,3 +1999,8 @@ main h2 .count { margin-left: 8px; }
   transition: opacity .15s, transform .15s, visibility .15s; pointer-events: none; z-index: 20; }
 .mysite-tip strong { display: block; margin-bottom: 2px; color: #fff; font-weight: 600; }
 .mysite.has-tip:hover .mysite-tip, .mysite.has-tip:focus-visible .mysite-tip { opacity: 1; visibility: visible; transform: none; }
+.projects-topbar { display: flex; justify-content: space-between; align-items: center; }
+.projects-topnav { display: flex; gap: 18px; align-items: center; }
+.projects-topnav a { display: inline-flex; gap: 6px; align-items: center; color: var(--ink-2); text-decoration: none; font-size: 14px; font-weight: 500; }
+.projects-topnav a:hover { color: var(--accent); }
+.projects-topnav svg { width: 16px; height: 16px; }

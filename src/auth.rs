@@ -333,6 +333,7 @@ pub async fn resolve(state: &AuthState, headers: &HeaderMap) -> anyhow::Result<O
 /// static assets and the health check.
 fn is_public(path: &str) -> bool {
     path == "/sign-in"
+        || path == "/sign-out"
         || path == "/welcome"
         || path == "/api/auth_info"
         || path.starts_with("/api/auth_info")

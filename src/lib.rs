@@ -3,6 +3,7 @@
 pub mod aeo;
 pub mod app;
 pub mod domain;
+pub mod landing;
 pub mod markdown;
 pub mod prompt_discovery;
 pub mod radar;

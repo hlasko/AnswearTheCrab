@@ -2745,6 +2745,7 @@ pub fn App() -> impl IntoView {
                     <Route path=StaticSegment("projects") view=ProjectsPage/>
                     <Route path=StaticSegment("sign-in") view=SignInPage/>
                     <Route path=StaticSegment("welcome") view=LandingPage/>
+                    <Route path=StaticSegment("sign-out") view=SignOutPage/>
                 </Routes>
             </Shell>
         </Router>
@@ -2756,7 +2757,7 @@ pub fn App() -> impl IntoView {
 #[component]
 fn Shell(children: Children) -> impl IntoView {
     let location = use_location();
-    let public = move || matches!(location.pathname.get().as_str(), "/welcome" | "/sign-in" | "/projects");
+    let public = move || matches!(location.pathname.get().as_str(), "/welcome" | "/sign-in" | "/sign-out" | "/projects");
     let content = children();
     view! {
         <div class="app-layout" class:is-public=public>
@@ -2772,83 +2773,19 @@ fn enter_href(clerk: bool) -> &'static str {
     if clerk { "/sign-in" } else { "/projects" }
 }
 
-/// Public product page with the way in.
+/// Public product page with the way in: the monoask landing (src/landing).
+/// It waits for the auth check so its calls to action lead to the right door.
 #[component]
 fn LandingPage() -> impl IntoView {
     let info = Resource::new(|| (), |_| auth_info());
-    let cta = move |label: &'static str, class: &'static str| {
-        view! {
-            <Suspense fallback=move || view! { <a class=class href="/sign-in">{label}</a> }>
-                {move || {
-                    let clerk = info.get().and_then(|r| r.ok()).is_some_and(|i| i.clerk);
-                    view! { <a class=class href=enter_href(clerk)>{label}</a> }
-                }}
-            </Suspense>
-        }
-    };
     view! {
-        <div class="landing">
-            <header class="landing-nav">
-                <a class="landing-brand" href="/welcome"><span aria-hidden="true">"🦀"</span>" answer the crab"</a>
-                <nav>
-                    <a href="#how">"How it works"</a>
-                    <a href="#api">"API"</a>
-                    {cta("Sign in", "landing-link")}
-                </nav>
-            </header>
-
-            <section class="landing-hero">
-                <p class="landing-eyebrow">"Keyword questions · AI answers · content briefs"</p>
-                <h1>"See every question people ask. Then write the page AI quotes."</h1>
-                <p class="landing-sub">
-                    "Type a topic. Get the questions, comparisons and long-tail phrases from Google, \
-                     YouTube, Bing and Perplexity, with search and AI volume. Turn the best ones into \
-                     briefs built from what already ranks and what Google's AI already says."
-                </p>
-                <div class="landing-actions">
-                    {cta("Get started", "landing-cta")}
-                    <a class="landing-secondary" href="#how">"See how it works"</a>
-                </div>
-                <div class="landing-wheel" aria-hidden="true">
-                    <span style="--a:0deg">"jak"</span><span style="--a:45deg">"czy"</span>
-                    <span style="--a:90deg">"dlaczego"</span><span style="--a:135deg">"ile"</span>
-                    <span style="--a:180deg">"vs"</span><span style="--a:225deg">"dla"</span>
-                    <span style="--a:270deg">"gdzie"</span><span style="--a:315deg">"kiedy"</span>
-                    <b>"pompa ciepła"</b>
-                </div>
-            </section>
-
-            <section class="landing-steps" id="how">
-                <article>
-                    <span class="landing-num">"1"</span>
-                    <h3>"Research"</h3>
-                    <p>"Questions, prepositions, comparisons and A–Z, with Google and AI search volume. Light mode for a quick, cheap pass."</p>
-                </article>
-                <article>
-                    <span class="landing-num">"2"</span>
-                    <h3>"Brief"</h3>
-                    <p>"People Also Ask sorted by demand, the AI overview and who it cites, what ranking pages cover. Kept in your market's language."</p>
-                </article>
-                <article>
-                    <span class="landing-num">"3"</span>
-                    <h3>"Write and track"</h3>
-                    <p>"Drafts and FAQ from the brief, then watch whether your site is cited or named in AI answers over time."</p>
-                </article>
-            </section>
-
-            <section class="landing-api" id="api">
-                <div>
-                    <h2>"Use it from your own app"</h2>
-                    <p>"Every project gets API tokens. Start a search, poll for the result, build your own UI on top."</p>
-                </div>
-                <pre><code>"curl -X POST /v1/searches \\\n  -H 'Authorization: Bearer atp_…' \\\n  -d '{\"keyword\":\"pompa ciepła\",\"market\":\"pl-pl\"}'"</code></pre>
-            </section>
-
-            <footer class="landing-foot">
-                {cta("Sign in", "landing-link")}
-                <a class="landing-link" href="/v1/openapi.yaml">"API reference"</a>
-            </footer>
-        </div>
+        <Title text="monoask: o co ludzie pytają wyszukiwarkę"/>
+        <Suspense fallback=|| ()>
+            {move || Suspend::new(async move {
+                let clerk = info.await.ok().is_some_and(|i| i.clerk);
+                view! { <crate::landing::MonoaskLanding enter=enter_href(clerk)/> }
+            })}
+        </Suspense>
     }
 }
 
@@ -2977,6 +2914,13 @@ fn AppSidebar() -> impl IntoView {
                         </svg>
                         <span>"Settings"</span>
                     </a>
+                    <a href="/welcome">
+                        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M10 21v-6h4v6"/>
+                        </svg>
+                        <span>"Home page"</span>
+                    </a>
+                    <SignOutLink/>
                 </nav>
             </div>
         </aside>
@@ -4581,7 +4525,13 @@ fn ProjectsPage() -> impl IntoView {
     view! {
         <div class="projects-page">
             <header class="projects-head">
-                <a class="landing-brand" href="/welcome"><span aria-hidden="true">"🦀"</span>" answer the crab"</a>
+                <div class="projects-topbar">
+                    <a class="landing-brand" href="/welcome"><span aria-hidden="true">"🦀"</span>" answer the crab"</a>
+                    <nav class="projects-topnav">
+                        <a href="/welcome">"Home page"</a>
+                        <SignOutLink/>
+                    </nav>
+                </div>
                 <h1>"Your projects"</h1>
                 <p class="meta">"Each project keeps its own searches, briefs, drafts, domain and API tokens."</p>
             </header>
@@ -4773,6 +4723,53 @@ fn SignInPage() -> impl IntoView {
                         <p class="meta">"Sign-in is off on this instance (AUTH_MODE=none). You are the local user."</p>
                         <a href="/">"Go to research"</a>
                     }.into_any(),
+                })}
+            </Suspense>
+        </section>
+    }
+}
+
+/// "Sign out" in the sidebar, only when there is a real sign-in to leave.
+#[component]
+fn SignOutLink() -> impl IntoView {
+    let info = Resource::new(|| (), |_| auth_info());
+    view! {
+        <Suspense fallback=|| ()>
+            {move || info.get().and_then(|r| r.ok()).filter(|i| i.clerk).map(|_| view! {
+                <a href="/sign-out" rel="nofollow">
+                    <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="m16 17 5-5-5-5"/><path d="M21 12H9"/>
+                    </svg>
+                    <span>"Sign out"</span>
+                </a>
+            })}
+        </Suspense>
+    }
+}
+
+/// Ends the Clerk session (its cookies live with Clerk, so the browser SDK
+/// has to do it) and lands on the product page. Without Clerk there is no
+/// session to end, so it just goes home.
+#[component]
+fn SignOutPage() -> impl IntoView {
+    let info = Resource::new(|| (), |_| auth_info());
+    view! {
+        <section class="signin-card">
+            <a class="landing-brand" href="/welcome"><span aria-hidden="true">"🦀"</span>" answer the crab"</a>
+            <h1>"Signing out…"</h1>
+            <p class="meta"><a href="/welcome">"Go to the home page"</a></p>
+            <Suspense fallback=|| ()>
+                {move || info.get().and_then(|r| r.ok()).map(|i| match (i.clerk, i.publishable_key) {
+                    (true, Some(key)) => view! {
+                        <script
+                            async
+                            crossorigin="anonymous"
+                            data-clerk-publishable-key=key
+                            src="https://cdn.jsdelivr.net/npm/@clerk/clerk-js@5/dist/clerk.browser.js"
+                            onload="window.Clerk.load().then(function(){ return window.Clerk.signOut(); }).finally(function(){ location.replace('/welcome'); })"
+                        ></script>
+                    }.into_any(),
+                    _ => view! { <script>"location.replace('/welcome')"</script> }.into_any(),
                 })}
             </Suspense>
         </section>
