@@ -1928,3 +1928,20 @@ main h2 .count { margin-left: 8px; }
 }
 .landing-hero > *, .landing-api > *, .landing-steps > * { min-width: 0; }
 .landing-hero h1 { overflow-wrap: break-word; }
+
+/* Projects page */
+.projects-page { max-width: 1040px; margin: 0 auto; padding: 28px 24px 72px; }
+.projects-head h1 { font-size: clamp(28px, 4vw, 40px); letter-spacing: -0.03em; margin: 28px 0 4px; }
+.project-new { display: flex; gap: 10px; margin: 24px 0 8px; flex-wrap: wrap; }
+.project-new .domain-input { flex: 1 1 260px; }
+.project-grid { list-style: none; padding: 0; margin: 20px 0 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 16px; }
+.project-card { background: #fff; border: 1px solid var(--line); border-radius: 14px; padding: 20px; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.project-card.is-current { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.project-card-top { display: flex; justify-content: space-between; align-items: start; gap: 8px; }
+.project-card h2 { margin: 0; font-size: 19px; overflow-wrap: anywhere; }
+.project-stats { display: flex; gap: 14px; margin: 0; color: var(--muted); font-size: 14px; flex-wrap: wrap; }
+.project-stats b { color: var(--ink); margin-right: 3px; }
+.project-card form { margin-top: auto; padding-top: 6px; }
+.project-card .brief-submit { width: 100%; }
+.project-all { display: block; font-size: 13px; color: var(--muted); text-decoration: none; margin-bottom: 4px; }
+.project-all:hover { color: var(--accent); }

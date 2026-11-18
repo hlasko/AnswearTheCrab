@@ -2441,6 +2441,19 @@ pub struct ProjectInfo {
     pub current: bool,
 }
 
+/// A project with a little activity summary, for the projects page.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProjectCard {
+    pub id: String,
+    pub name: String,
+    pub role: String,
+    pub current: bool,
+    pub searches: i64,
+    pub briefs: i64,
+    pub drafts: i64,
+    pub last_activity: Option<String>,
+}
+
 /// An API token, without its secret.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TokenInfo {

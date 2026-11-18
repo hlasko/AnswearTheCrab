@@ -1552,6 +1552,15 @@ pub async fn list_projects() -> Result<Vec<crate::domain::ProjectInfo>, ServerFn
         .map_err(|e| ServerFnError::new(e.to_string()))
 }
 
+#[server(ProjectCards, "/api")]
+pub async fn project_cards() -> Result<Vec<crate::domain::ProjectCard>, ServerFnError> {
+    let st = ssr::state()?;
+    let ctx = ssr::ctx()?;
+    crate::projects::cards(&st.pool, &ctx)
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))
+}
+
 /// Switches the active project by setting the cookie the auth layer reads.
 /// Membership is checked here and again on every request.
 #[server(SwitchProject, "/api")]
@@ -1592,7 +1601,8 @@ pub async fn create_project(name: String) -> Result<(), ServerFnError> {
     if let Ok(pid) = uuid::Uuid::parse_str(&p.id) {
         set_project_cookie(pid);
     }
-    leptos_axum::redirect("/settings");
+    // Straight into the new, empty project.
+    leptos_axum::redirect("/");
     Ok(())
 }
 
@@ -2715,6 +2725,7 @@ pub fn App() -> impl IntoView {
                     <Route path=StaticSegment("radar") view=crate::radar::RadarPage/>
                     <Route path=(StaticSegment("brief"), ParamSegment("id")) view=BriefPage/>
                     <Route path=StaticSegment("settings") view=SettingsPage/>
+                    <Route path=StaticSegment("projects") view=ProjectsPage/>
                     <Route path=StaticSegment("sign-in") view=SignInPage/>
                     <Route path=StaticSegment("welcome") view=LandingPage/>
                 </Routes>
@@ -2728,7 +2739,7 @@ pub fn App() -> impl IntoView {
 #[component]
 fn Shell(children: Children) -> impl IntoView {
     let location = use_location();
-    let public = move || matches!(location.pathname.get().as_str(), "/welcome" | "/sign-in");
+    let public = move || matches!(location.pathname.get().as_str(), "/welcome" | "/sign-in" | "/projects");
     let content = children();
     view! {
         <div class="app-layout" class:is-public=public>
@@ -2741,7 +2752,7 @@ fn Shell(children: Children) -> impl IntoView {
 /// Where to send someone who wants in: Clerk's sign-in when it is on,
 /// straight into the workspace when auth is off.
 fn enter_href(clerk: bool) -> &'static str {
-    if clerk { "/sign-in" } else { "/" }
+    if clerk { "/sign-in" } else { "/projects" }
 }
 
 /// Public product page with the way in.
@@ -4509,6 +4520,7 @@ fn ProjectSwitcher() -> impl IntoView {
     let switch = ServerAction::<SwitchProject>::new();
     let list = Resource::new(|| (), |_| list_projects());
     view! {
+        <a class="project-all" href="/projects">"All projects"</a>
         <Suspense fallback=|| ()>
             {move || list.get().and_then(|r| r.ok()).map(|ps| {
                 let current = ps.iter().find(|p| p.current).map(|p| p.name.clone()).unwrap_or_default();
@@ -4529,6 +4541,61 @@ fn ProjectSwitcher() -> impl IntoView {
                 }
             })}
         </Suspense>
+    }
+}
+
+/// All projects as cards: create one, or step into one.
+#[component]
+fn ProjectsPage() -> impl IntoView {
+    let create = ServerAction::<CreateProject>::new();
+    let open = ServerAction::<SwitchProject>::new();
+    let cards = Resource::new(|| (), |_| project_cards());
+    view! {
+        <div class="projects-page">
+            <header class="projects-head">
+                <a class="landing-brand" href="/welcome"><span aria-hidden="true">"🦀"</span>" answer the crab"</a>
+                <h1>"Your projects"</h1>
+                <p class="meta">"Each project keeps its own searches, briefs, drafts, domain and API tokens."</p>
+            </header>
+            <ActionForm action=create attr:class="project-new">
+                <input type="text" name="name" class="domain-input" placeholder="New project, e.g. client name" required maxlength="80"/>
+                <button type="submit" class="brief-submit">"Create and open"</button>
+            </ActionForm>
+            {move || create.value().get().and_then(|r| r.err()).map(|e| view! { <p class="error">{e.to_string()}</p> })}
+            <Suspense fallback=|| view! { <p class="meta">"Loading…"</p> }>
+                {move || cards.get().map(|r| match r {
+                    Err(e) => view! { <p class="error">{e.to_string()}</p> }.into_any(),
+                    Ok(ps) => view! {
+                        <ul class="project-grid">
+                            {ps.into_iter().map(|p| {
+                                let id = p.id.clone();
+                                view! {
+                                    <li class="project-card" class:is-current=p.current>
+                                        <div class="project-card-top">
+                                            <h2>{p.name.clone()}</h2>
+                                            {p.current.then(|| view! { <span class="badge">"open now"</span> })}
+                                        </div>
+                                        <p class="project-stats">
+                                            <span><b>{p.searches}</b>" searches"</span>
+                                            <span><b>{p.briefs}</b>" briefs"</span>
+                                            <span><b>{p.drafts}</b>" drafts"</span>
+                                        </p>
+                                        <p class="meta">
+                                            {p.role.clone()}
+                                            {p.last_activity.clone().map(|d| format!(" · last activity {d}"))}
+                                        </p>
+                                        <ActionForm action=open>
+                                            <input type="hidden" name="id" value=id/>
+                                            <button type="submit" class="brief-submit">"Open project"</button>
+                                        </ActionForm>
+                                    </li>
+                                }
+                            }).collect_view()}
+                        </ul>
+                    }.into_any(),
+                })}
+            </Suspense>
+        </div>
     }
 }
 
@@ -4648,7 +4715,7 @@ fn SignInPage() -> impl IntoView {
                             crossorigin="anonymous"
                             data-clerk-publishable-key=key
                             src="https://cdn.jsdelivr.net/npm/@clerk/clerk-js@5/dist/clerk.browser.js"
-                            onload="window.Clerk.load().then(function(){ if (window.Clerk.user) { location.href='/'; } else { window.Clerk.mountSignIn(document.getElementById('clerk-sign-in'), {forceRedirectUrl: '/'}); } })"
+                            onload="window.Clerk.load().then(function(){ if (window.Clerk.user) { location.href='/projects'; } else { window.Clerk.mountSignIn(document.getElementById('clerk-sign-in'), {forceRedirectUrl: '/projects'}); } })"
                         ></script>
                     }.into_any(),
                     (true, None) => view! {
