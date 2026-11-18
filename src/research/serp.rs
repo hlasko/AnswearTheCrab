@@ -270,11 +270,24 @@ impl SerpSource {
                                     .and_then(Value::as_i64)
                                     .unwrap_or(0) as i32,
                                 url: url.to_string(),
-                                domain: item
-                                    .get("domain")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default()
-                                    .to_string(),
+                                domain: {
+                                    let d = item
+                                        .get("domain")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default()
+                                        .to_string();
+                                    // google.com/goto results still name the
+                                    // real site in the breadcrumb
+                                    // ("https://www.filmweb.pl › vod › ...").
+                                    if is_google_redirect(url) {
+                                        item.get("breadcrumb")
+                                            .and_then(Value::as_str)
+                                            .and_then(|b| host_of(b.split_whitespace().next().unwrap_or("")))
+                                            .unwrap_or(d)
+                                    } else {
+                                        d
+                                    }
+                                },
                                 title: item.get("title").and_then(Value::as_str).map(String::from),
                                 description: item
                                     .get("description")
@@ -812,5 +825,19 @@ mod tests {
         let _ = shutdown.send(());
         server.await??;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod redirect_tests {
+    use super::*;
+
+    #[test]
+    fn spots_google_redirects_and_reads_hosts() {
+        assert!(is_google_redirect("https://google.com/goto?url=CAES"));
+        assert!(is_google_redirect("https://www.google.com/goto?url=CAES"));
+        assert!(!is_google_redirect("https://www.filmweb.pl/goto?x"));
+        assert_eq!(host_of("https://www.filmweb.pl").as_deref(), Some("filmweb.pl"));
+        assert_eq!(host_of("Komentarzy: 1"), None);
     }
 }
