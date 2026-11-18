@@ -30,13 +30,15 @@ where
     Fut: Future<Output = Result<T, ServerFnError>>,
 {
     let owner = Owner::new();
+    // The future must be wrapped while the owner is current: ScopedFuture
+    // captures the owner at construction and restores it on every poll.
     let fut = owner.with(|| {
         provide_context(state.clone());
         provide_context(parts);
         provide_context(leptos_axum::ResponseOptions::default());
-        f()
+        leptos::reactive::computed::ScopedFuture::new(f())
     });
-    let out = leptos::reactive::computed::ScopedFuture::new(fut).await;
+    let out = fut.await;
     drop(owner);
     out.map_err(ApiError::from)
 }

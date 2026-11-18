@@ -458,3 +458,12 @@ field paths that a self-authored mock would happily confirm. It already did:
   invalid credentials: HTTP 401, code `40100` (not `40101`) and `"tasks": null`.
 
 All fixtures cost nothing to run.
+
+
+## Projects, auth and the API
+
+Data lives in projects; one instance serves many. Sign-in is off by default
+(`AUTH_MODE=none`, a single local user); Clerk is built in and switched on
+with env vars, see `docs/auth.md`. Other apps use this backend through the
+REST API at `/v1` with a project token, see `docs/api.md` and
+`/v1/openapi.yaml`.
