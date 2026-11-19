@@ -1281,6 +1281,69 @@ pub struct Brief {
     pub created_at: String,
 }
 
+/// One section of a suggested outline, with why it is there.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutlineSection {
+    pub title: String,
+    /// The measured reason, e.g. "Most asked: 216 AI asks a month".
+    pub note: String,
+    pub ai: Option<i64>,
+    /// True when the section comes from ground the AI answer leaves out.
+    pub gap: bool,
+}
+
+/// A suggested outline built only from what the brief measured: questions
+/// people ask often enough become sections, subjects the ranking pages cover
+/// and Google's AI answer skips are added after them, the rest is the FAQ.
+/// Nothing here is invented; every line points at a number in the brief.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Outline {
+    pub h1: String,
+    pub sections: Vec<OutlineSection>,
+    pub faq: Vec<(String, Option<i64>)>,
+}
+
+impl Brief {
+    pub fn outline(&self) -> Outline {
+        let qs = self.questions_by_volume();
+        let top = qs.first().and_then(|(_, v)| v.ai).unwrap_or(0);
+        let mut sections: Vec<OutlineSection> = Vec::new();
+        let mut faq = Vec::new();
+        for (q, v) in qs {
+            // A section needs real demand: at least 5% of the most asked
+            // question, and no more than five of them so the page stays one page.
+            let big = v.ai.is_some_and(|n| n > 0 && n * 20 >= top) && sections.len() < 5;
+            match (big, v.ai) {
+                (true, Some(n)) => {
+                    let mut note = if sections.is_empty() {
+                        format!("Most asked: {n} AI asks a month")
+                    } else {
+                        format!("{n} AI asks a month")
+                    };
+                    if let Some(g) = v.google {
+                        note.push_str(&format!(", {g} Google searches"));
+                    }
+                    sections.push(OutlineSection { title: q, note, ai: v.ai, gap: false });
+                }
+                _ => faq.push((q, v.ai)),
+            }
+        }
+        for g in crate::aeo::topic_gap(self).into_iter().take(3) {
+            sections.push(OutlineSection {
+                note: format!("On {} ranking pages, missing from Google's AI answer", g.competitors),
+                title: g.title,
+                ai: None,
+                gap: true,
+            });
+        }
+        let mut h1 = self.topic.trim().to_string();
+        if let Some(first) = h1.chars().next() {
+            h1 = first.to_uppercase().collect::<String>() + &h1[first.len_utf8()..];
+        }
+        Outline { h1, sections, faq }
+    }
+}
+
 /// How much demand a People Also Ask question has.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct QuestionVolume {
@@ -2478,4 +2541,58 @@ pub struct NewToken {
 pub struct AuthInfo {
     pub clerk: bool,
     pub publishable_key: Option<String>,
+}
+
+#[cfg(test)]
+mod outline_tests {
+    use super::*;
+
+    fn with_questions(qs: &[(&str, Option<i64>)]) -> Brief {
+        let mut volumes = std::collections::HashMap::new();
+        for (q, ai) in qs {
+            volumes.insert(volume_key(q), QuestionVolume { google: None, ai: *ai });
+        }
+        Brief {
+            id: "x".into(),
+            topic: "jakie są 10 najlepszych komedii?".into(),
+            language: "pl".into(),
+            country: "pl".into(),
+            status: "done".into(),
+            error: None,
+            ai_overview: None,
+            ai_sources: vec![],
+            questions: qs.iter().map(|q| q.0.to_string()).collect(),
+            related: vec![],
+            competitors: vec![],
+            ai_answers: vec![],
+            question_volumes: volumes,
+            created_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn asked_questions_become_sections_and_the_rest_the_faq() {
+        let b = with_questions(&[
+            ("Jakie 10 filmów warto obejrzeć?", Some(216)),
+            ("Jakie są komedie romantyczne?", Some(28)),
+            ("Jakie są 20 najlepszych komedii?", Some(6)),
+            ("Jaka komedia na wieczór?", Some(0)),
+            ("Jakie komedie wszech czasów?", None),
+        ]);
+        let o = b.outline();
+        assert_eq!(o.h1, "Jakie są 10 najlepszych komedii?");
+        let titles: Vec<&str> = o.sections.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(titles, ["Jakie 10 filmów warto obejrzeć?", "Jakie są komedie romantyczne?"]);
+        assert_eq!(o.sections[0].note, "Most asked: 216 AI asks a month");
+        assert_eq!(o.faq.len(), 3);
+    }
+
+    #[test]
+    fn no_more_than_five_sections_from_questions() {
+        let qs: Vec<(String, Option<i64>)> = (0..8).map(|i| (format!("Pytanie {i}?"), Some(100))).collect();
+        let refs: Vec<(&str, Option<i64>)> = qs.iter().map(|(q, v)| (q.as_str(), *v)).collect();
+        let o = with_questions(&refs).outline();
+        assert_eq!(o.sections.len(), 5);
+        assert_eq!(o.faq.len(), 3);
+    }
 }
