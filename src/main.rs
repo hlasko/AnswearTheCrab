@@ -61,6 +61,7 @@ async fn main() -> anyhow::Result<()> {
         include_str!("../migrations/0024_citation_mentions.sql"),
         include_str!("../migrations/0025_question_volumes.sql"),
         include_str!("../migrations/0026_projects.sql"),
+        include_str!("../migrations/0027_brief_progress.sql"),
     ] {
         sqlx::raw_sql(sql).execute(&pool).await?;
     }
@@ -475,6 +476,21 @@ async fn main() -> anyhow::Result<()> {
         .layer(axum::middleware::from_fn_with_state(
             auth_state.clone(),
             atp::auth::middleware,
+        ))
+        // The CSS and WASM keep their names across builds, so a browser that
+        // cached them kept an old look after a deploy. Make it revalidate.
+        .layer(axum::middleware::from_fn(
+            |req: axum::extract::Request, next: axum::middleware::Next| async move {
+                let pkg = req.uri().path().starts_with("/pkg/");
+                let mut res = next.run(req).await;
+                if pkg {
+                    res.headers_mut().insert(
+                        axum::http::header::CACHE_CONTROL,
+                        axum::http::HeaderValue::from_static("no-cache"),
+                    );
+                }
+                res
+            },
         ));
 
     // Watched topics re-run themselves; see `watch.rs`. Spawned before the
@@ -509,19 +525,43 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!("listening on http://{addr}");
 
-    let http = async {
-        axum::serve(listener, app.into_make_service())
-            .await
-            .map_err(anyhow::Error::from)
+    // One stop signal (Ctrl+C or SIGTERM) for both the web server and the
+    // workers. Before, only the workers listened, so the HTTP server kept the
+    // process alive after Ctrl+C.
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        tracing::info!("shutting down (press Ctrl+C again to force)");
+        let _ = stop_tx.send(true);
+        // A long job (a brief, a draft) can hold shutdown up; a second signal
+        // or 10 seconds ends it regardless.
+        tokio::select! {
+            _ = shutdown_signal() => {}
+            _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => {}
+        }
+        tracing::warn!("forcing exit");
+        std::process::exit(130);
+    });
+    let stopped = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
+        let _ = rx.wait_for(|s| *s).await;
     };
-    let monitor = async {
+
+    let http = {
+        let rx = stop_rx.clone();
+        async move {
+            axum::serve(listener, app.into_make_service())
+                .with_graceful_shutdown(stopped(rx))
+                .await
+                .map_err(anyhow::Error::from)
+        }
+    };
+    let monitor = async move {
         Monitor::new()
             .register(worker)
             .register(brief_worker)
             .register(draft_worker)
-            .run_with_signal(async {
-                tokio::signal::ctrl_c().await?;
-                tracing::info!("shutting down");
+            .run_with_signal(async move {
+                stopped(stop_rx).await;
                 Ok(())
             })
             .await
@@ -529,7 +569,32 @@ async fn main() -> anyhow::Result<()> {
     };
 
     tokio::try_join!(http, monitor)?;
-    Ok(())
+    tracing::info!("stopped");
+    // Background loops (watch, radar) are not awaited; leave right away.
+    std::process::exit(0)
+}
+
+/// Ctrl+C, or SIGTERM from `kill` / a process manager.
+#[cfg(feature = "ssr")]
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let term = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = term => {}
+    }
 }
 
 #[cfg(not(feature = "ssr"))]
