@@ -1590,6 +1590,9 @@ pub struct PageCheck {
     pub ranks: Vec<PhraseRank>,
     pub cited: Option<bool>,
     pub checked_at: String,
+    /// The calendar day, "Oct 27", for a time axis
+    #[serde(default)]
+    pub day: String,
 }
 
 /// A published page, and how it has fared since.
@@ -2413,6 +2416,7 @@ mod tracked_page_tests {
                     ranks: vec![],
                     cited: None,
                     checked_at: String::new(),
+                    day: String::new(),
                 })
                 .collect(),
         };

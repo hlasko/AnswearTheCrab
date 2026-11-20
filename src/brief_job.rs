@@ -48,7 +48,7 @@ pub async fn build_brief(
     let pool: &PgPool = &pool;
     tracing::info!("researching `{}` ({})", job.topic, job.brief_id);
 
-    sqlx::query("update briefs set status = 'running', started_at = now() where id = $1")
+    sqlx::query("update briefs set status = 'running', started_at = now(), progress = 5, stage = 'Google results' where id = $1")
         .bind(job.brief_id)
         .execute(pool)
         .await
@@ -64,7 +64,11 @@ pub async fn build_brief(
     // of the others, so errors are collected rather than propagated.
     let mut findings = Findings::default();
     let mut errors: Vec<String> = Vec::new();
-    for source in sources.0.iter() {
+    let n_sources = sources.0.len();
+    for (i, source) in sources.0.iter().enumerate() {
+        if n_sources > 1 {
+            step(pool, job.brief_id, 5 + (i * 50 / n_sources) as i16, &format!("Google results {}/{n_sources}", i + 1)).await;
+        }
         match source
             .research(&job.topic, &job.language, &job.country)
             .await
@@ -98,7 +102,9 @@ pub async fn build_brief(
                 .chain(findings.questions.iter().take(2).cloned())
                 .collect();
             let mut got = Vec::new();
-            for q in qs {
+            let n_qs = qs.len().max(1);
+            for (i, q) in qs.into_iter().enumerate() {
+                step(pool, job.brief_id, 55 + (i * 38 / n_qs) as i16, &format!("AI answers {}/{n_qs}", i + 1)).await;
                 // Perplexity has no language field; without a hint, brand
                 // questions came back in whatever language its sources used.
                 let asked = format!(
@@ -137,6 +143,7 @@ pub async fn build_brief(
         }
     };
 
+    step(pool, job.brief_id, 95, "Assembling").await;
     // Acquire database locks only after all external requests have completed.
     let mut tx = pool.begin().await.map_err(to_err)?;
     sqlx::query("delete from brief_competitors where brief_id = $1")
@@ -206,7 +213,7 @@ pub async fn build_brief(
 
     sqlx::query(
         "update briefs
-            set status = 'done',
+            set status = 'done', progress = 100, stage = null,
                 finished_at = now(),
                 error = $2,
                 ai_overview = $3,
@@ -314,4 +321,18 @@ fn err(msg: &str) -> Error {
 
 fn to_err<E: std::fmt::Display>(e: E) -> Error {
     err(&e.to_string())
+}
+
+/// Moves the progress bar. A lost update only costs a stale bar, so errors
+/// are logged, never returned.
+async fn step(pool: &PgPool, id: Uuid, progress: i16, stage: &str) {
+    if let Err(e) = sqlx::query("update briefs set progress = $2, stage = $3 where id = $1")
+        .bind(id)
+        .bind(progress)
+        .bind(stage)
+        .execute(pool)
+        .await
+    {
+        tracing::warn!("brief {id}: progress update failed: {e}");
+    }
 }

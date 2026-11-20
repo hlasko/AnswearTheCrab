@@ -151,7 +151,7 @@ impl OpenRouter {
             .bearer_auth(&self.api_key)
             // OpenRouter uses these for attribution; harmless elsewhere.
             .header("HTTP-Referer", "https://github.com/answer-the-crab")
-            .header("X-Title", "Answer the Crab")
+            .header("X-Title", "monoask")
             .json(&body)
             .send()
             .await?;

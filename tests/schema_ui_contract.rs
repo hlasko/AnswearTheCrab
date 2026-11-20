@@ -9,13 +9,12 @@ fn radar_form_uses_labelled_native_controls_and_live_status() {
     for name in ["domain", "subdomains", "engine", "country", "language"] {
         assert!(html.contains(&format!("name=\"{name}\"")), "missing {name}");
     }
-    assert_eq!(html.matches("<label>").count(), 5);
+    assert_eq!(html.matches("<label").count(), 4);
     assert!(html.contains("aria-live=\"polite\""));
     assert!(html.contains("aria-busy=\"false\""));
     assert!(html.contains("type=\"submit\""));
     assert!(html.contains("type=\"checkbox\""));
-    assert!(html.contains("Enter any domain to search the local corpus."));
-    assert!(html.contains("No paid API calls, no queued jobs."));
+    assert!(html.contains("no new calls"));
 }
 
 #[tokio::test]

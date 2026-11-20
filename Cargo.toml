@@ -57,6 +57,7 @@ web-sys = { version = "0.3", optional = true, features = [
     "DomRect", "CssStyleDeclaration", "ImageData", "Path2d", "MediaQueryList",
     "Event", "EventTarget", "MouseEvent", "PointerEvent", "KeyboardEvent", "HtmlLinkElement",
     "HtmlHeadElement", "DomStringMap", "Location", "UrlSearchParams", "History",
+    "Navigator", "Clipboard",
 ] }
 wasm-bindgen-futures = { version = "0.4", optional = true }
 send_wrapper = { version = "0.6", optional = true }

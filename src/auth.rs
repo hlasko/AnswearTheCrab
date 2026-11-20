@@ -51,8 +51,14 @@ pub struct AuthCtx {
 }
 
 impl AuthCtx {
+    /// Owners and editors change things; reviewers, viewers and guests read.
     pub fn can_write(&self) -> bool {
-        self.role != "viewer"
+        self.role == "owner" || self.role == "editor"
+    }
+
+    /// A guest sees only the articles shared with them, nothing else.
+    pub fn is_guest(&self) -> bool {
+        self.role == "guest"
     }
 }
 
@@ -220,6 +226,23 @@ pub async fn ensure_user(
     .bind(name)
     .fetch_one(&mut *tx)
     .await?;
+    // Invitations to this address become memberships on the first sign-in
+    // with it, so an invited person lands in the project they were asked into.
+    if let Some(email) = email.map(str::trim).filter(|e| !e.is_empty()) {
+        sqlx::query(
+            "insert into project_members (project_id, user_id, role)
+             select project_id, $1, role from project_invites where lower(email) = lower($2)
+             on conflict (project_id, user_id) do nothing",
+        )
+        .bind(id)
+        .bind(email)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("delete from project_invites where lower(email) = lower($1)")
+            .bind(email)
+            .execute(&mut *tx)
+            .await?;
+    }
     let has: bool =
         sqlx::query_scalar("select exists(select 1 from project_members where user_id = $1)")
             .bind(id)

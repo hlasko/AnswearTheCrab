@@ -43,7 +43,7 @@ pub async fn cards(pool: &PgPool, ctx: &AuthCtx) -> anyhow::Result<Vec<crate::do
                 briefs: r.map_or(0, |r| r.2),
                 drafts: r.map_or(0, |r| r.3),
                 domain: r.and_then(|r| r.5.clone()),
-                last_activity: r.and_then(|r| r.4).map(|t| t.format("%Y-%m-%d").to_string()),
+                last_activity: r.and_then(|r| r.4).map(crate::app::ssr::humanise_age),
                 id: p.id,
                 name: p.name,
                 role: p.role,
