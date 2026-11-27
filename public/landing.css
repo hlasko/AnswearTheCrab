@@ -83,7 +83,7 @@
 
 /* ASCII text: 00 and 01 */
 .lc-ascii { margin: 0; font: 13px/1.45 'JetBrains Mono', ui-monospace, monospace; color: var(--ink-2); white-space: pre; overflow: hidden; }
-.lc-ascii--map { font-size: clamp(9px, calc((100vw - 96px) / 89), 12.5px); line-height: 1.55; }
+.lc-ascii--map { font-size: clamp(7px, calc((100vw - 2 * var(--pad)) / 89), 28px) !important; line-height: 1.55; }
 .lc-steps { margin-top: 22px; }
 .lc-ascii .f { color: #c8c8c5; } .lc-ascii .g { color: #e2e2df; }
 .lc-ascii .d { color: var(--ink-3); } .lc-ascii .i { color: var(--ink); } .lc-ascii .m { color: var(--ink-2); }
@@ -150,3 +150,9 @@
   .lc [data-reveal] { opacity: 1; transform: none; transition: none; }
   .lc-word span { transform: none; opacity: 1; }
 }
+
+/* section heads: the line under the heading, always; the app window scales
+   with the page instead of leaving the right half empty */
+.lc-sh { grid-template-columns: 1fr !important; gap: 10px !important; align-items: start !important; }
+.lc-sh p { justify-self: start !important; max-width: 620px; }
+#lc-a00 { font-size: clamp(9px, min(calc((100vw - 2 * var(--pad)) / 63), calc((100vh - 300px) / 22)), 32px); }

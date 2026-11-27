@@ -31,6 +31,8 @@ fn section(path: &str) -> Option<(&'static str, &'static str, bool)> {
         "/briefs" => s("Content briefs", "/briefs", false),
         "/articles" => s("Articles", "/articles", false),
         "/people" => s("People", "/people", false),
+        "/calendar" => s("Calendar", "/calendar", false),
+        "/connectors" => s("Connectors", "/connectors", false),
         p if p.starts_with("/brief/") => s("Content briefs", "/briefs", true),
         "/gap" => s("Keyword gap", "/gap", false),
         "/youtube" => s("YouTube", "/youtube", false),

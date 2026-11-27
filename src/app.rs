@@ -31,9 +31,14 @@ use youtube_page::YoutubePage;
 mod pages_page;
 mod articles_page;
 mod people_page;
+mod calendar_page;
+mod connectors_page;
+mod editor;
 use pages_page::PagesPage;
 use articles_page::ArticlesPage;
 use people_page::PeoplePage;
+use calendar_page::CalendarPage;
+use connectors_page::ConnectorsPage;
 mod settings_page;
 use settings_page::SettingsPage;
 mod projects_page;
@@ -1043,6 +1048,14 @@ pub async fn list_drafts(brief_id: String) -> Result<Vec<Draft>, ServerFnError> 
     .fetch_all(&st.pool)
     .await
     .map_err(|e| ServerFnError::new(e.to_string()))?;
+    let started: Vec<(uuid::Uuid, Option<i64>)> = sqlx::query_as(
+        "select id, extract(epoch from now() - started_at)::bigint from drafts
+          where brief_id = $1 and status = 'running'",
+    )
+    .bind(uid)
+    .fetch_all(&st.pool)
+    .await
+    .map_err(|e| ServerFnError::new(e.to_string()))?;
 
     Ok(rows
         .into_iter()
@@ -1056,6 +1069,7 @@ pub async fn list_drafts(brief_id: String) -> Result<Vec<Draft>, ServerFnError> 
             created_at: r.5.to_rfc3339(),
             kind: r.6,
             instruction: r.7,
+            elapsed: started.iter().find(|x| x.0 == r.0).and_then(|x| x.1),
         })
         .collect())
 }
@@ -1378,6 +1392,62 @@ pub async fn update_search(id: String) -> Result<String, ServerFnError> {
 /// comparison of one thing with itself is noise. Uses the newest run per
 /// source, so re-running one engine refreshes its column without disturbing
 /// the others.
+/// What each engine added since its previous run of the same keyword.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct EngineChange {
+    pub source: String,
+    /// How long ago the previous run was
+    pub since: String,
+    pub added: Vec<(String, Option<i64>)>,
+    pub removed: usize,
+}
+
+#[server(EnginesChange, "/api")]
+pub async fn engines_change(id: String) -> Result<Vec<EngineChange>, ServerFnError> {
+    let uid = uuid::Uuid::parse_str(&id).map_err(|_| ServerFnError::new("bad id"))?;
+    let st = ssr::state()?;
+    ssr::own_search(&st.pool, uid).await?;
+    let err = |e: sqlx::Error| ServerFnError::new(e.to_string());
+    let (keyword, language, country): (String, String, String) = sqlx::query_as("select keyword, language, country from searches where id = $1")
+        .bind(uid).fetch_one(&st.pool).await.map_err(err)?;
+    // the two newest finished runs per engine
+    let runs: Vec<(String, uuid::Uuid, chrono::DateTime<chrono::Utc>, i64)> = sqlx::query_as(
+        "select source, id, created_at, rn from (
+             select source, id, created_at, row_number() over (partition by source order by created_at desc) rn
+               from searches
+              where lower(keyword) = lower($1) and language = $2 and country = $3 and status = 'done'
+                and project_id = (select project_id from searches where id = $4)) x
+          where rn <= 2",
+    )
+    .bind(&keyword).bind(&language).bind(&country).bind(uid)
+    .fetch_all(&st.pool).await.map_err(err)?;
+    let mut out = Vec::new();
+    let mut sources: Vec<String> = runs.iter().map(|r| r.0.clone()).collect();
+    sources.sort();
+    sources.dedup();
+    for src in sources {
+        let (Some(new), Some(old)) = (runs.iter().find(|r| r.0 == src && r.3 == 1), runs.iter().find(|r| r.0 == src && r.3 == 2)) else { continue };
+        let added: Vec<(String, Option<i64>)> = sqlx::query_as(
+            "select text, search_volume from suggestions where search_id = $1
+               and lower(trim(text)) not in (select lower(trim(text)) from suggestions where search_id = $2)
+             order by search_volume desc nulls last, text",
+        )
+        .bind(new.1).bind(old.1).fetch_all(&st.pool).await.map_err(err)?;
+        let removed: i64 = sqlx::query_scalar(
+            "select count(*) from suggestions where search_id = $2
+               and lower(trim(text)) not in (select lower(trim(text)) from suggestions where search_id = $1)",
+        )
+        .bind(new.1).bind(old.1).fetch_one(&st.pool).await.map_err(err)?;
+        let added: Vec<(String, Option<i64>)> = added.into_iter().filter(|(t, v)| {
+            let mut x = Suggestion::new(t.clone(), "", "");
+            x.search_volume = *v;
+            !crate::domain::is_noise(&keyword, &x)
+        }).collect();
+        out.push(EngineChange { source: src, since: ssr::humanise_age(old.2), added, removed: removed as usize });
+    }
+    Ok(out)
+}
+
 #[server(SourceComparison, "/api")]
 pub async fn source_comparison(id: String) -> Result<Option<SourceOverlap>, ServerFnError> {
     let uid = uuid::Uuid::parse_str(&id).map_err(|_| ServerFnError::new("bad id"))?;
@@ -1568,18 +1638,8 @@ pub async fn check_draft(draft_id: String) -> Result<DraftCheck, ServerFnError> 
         });
     }
     let n_sources = sources.len();
-    if n_sources == 0 {
-        // Briefs researched before competitor text was stored have nothing
-        // to check against. Say so instead of reporting every claim as
-        // unbacked, which would be the same number with the opposite meaning.
-        return Ok(DraftCheck {
-            total: 0,
-            backed: 0,
-            unbacked: vec![],
-            sources: 0,
-        });
-    }
-
+    // With nothing stored to compare against, every figure is unchecked
+    // rather than unbacked; the page says so and offers the web instead.
     let v = verify(&content, &sources);
     Ok(DraftCheck {
         total: v.total(),
@@ -2969,6 +3029,8 @@ pub fn App() -> impl IntoView {
                     <Route path=StaticSegment("briefs") view=BriefsPage/>
                     <Route path=StaticSegment("articles") view=ArticlesPage/>
                     <Route path=StaticSegment("people") view=PeoplePage/>
+                    <Route path=StaticSegment("calendar") view=CalendarPage/>
+                    <Route path=StaticSegment("connectors") view=ConnectorsPage/>
                     <Route path=StaticSegment("gap") view=GapPage/>
                     <Route path=StaticSegment("youtube") view=YoutubePage/>
                     <Route path=StaticSegment("pages") view=PagesPage/>
@@ -3187,6 +3249,7 @@ fn AppSidebar() -> impl IntoView {
             "M6 3h9l4 4v14H6zM14 3v5h5M9 12h7M9 16h5",
         ),
         ("/articles", "Articles", "M5 4h14v16H5zM8 8h8M8 12h8M8 16h5"),
+        ("/calendar", "Calendar", "M4 6h16v14H4zM4 10h16M8 3v5M16 3v5"),
         ("/gap", "Keyword gap", "M4 5h6v14H4zM14 9h6v10h-6z"),
         ("/youtube", "YouTube", "M4 5h16v14H4zM10 9l5 3-5 3z"),
         ("/pages", "Pages", "M3 4h18v16H3zM3 9h18M8 9v11"),
@@ -3268,6 +3331,12 @@ fn AppSidebar() -> impl IntoView {
                     <MySite/>
                 </div>
                 <nav class="site-nav sidebar-global-nav sidebar-bottom-nav" aria-label="Settings">
+                    <a class="sidebar-settings-link" title="Connectors" aria-current=move || (location.pathname.get() == "/connectors").then_some("page") href="/connectors">
+                        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M9 7V3M15 7V3M7 7h10v4a5 5 0 0 1-10 0zM12 16v5"/>
+                        </svg>
+                        <span>"Connectors"</span>
+                    </a>
                     <a class="sidebar-settings-link" title="People" aria-current=move || (location.pathname.get() == "/people").then_some("page") href="/people">
                         <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                             <circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0"/><path d="M16 4.5a3.5 3.5 0 0 1 0 7M18 14a6.5 6.5 0 0 1 3.5 6"/>
@@ -4760,9 +4829,8 @@ fn mention_line(n: i32) -> String {
 /// The alternative, writing again from the brief, throws away everything
 /// that was fine. An instruction plus the previous text lets the model edit.
 #[component]
-fn ReviseForm(draft_id: String) -> impl IntoView {
+fn ReviseForm(draft_id: String, open: RwSignal<bool>) -> impl IntoView {
     let action = ServerAction::<ReviseDraft>::new();
-    let open = RwSignal::new(false);
     view! {
         <div class="revise">
             {move || if open.get() {
@@ -4790,9 +4858,7 @@ fn ReviseForm(draft_id: String) -> impl IntoView {
                     </ActionForm>
                 }.into_any()
             } else {
-                view! {
-                    <button class="research" on:click=move |_| open.set(true)>"Revise"</button>
-                }.into_any()
+                ().into_any()
             }}
         </div>
     }
@@ -4823,10 +4889,23 @@ fn sentence_of(text: &str, claim: &str) -> String {
 /// list of them beside it. A mark opens a card: search the web, replace the
 /// claim in the text, or keep it. Resolved marks turn grey.
 #[component]
-fn DraftFacts(text: RwSignal<Option<String>>, claims: RwSignal<Vec<ClaimSt>>, dirty: RwSignal<bool>, draft_id: String) -> impl IntoView {
+fn DraftFacts(text: RwSignal<Option<String>>, claims: RwSignal<Vec<ClaimSt>>, dirty: RwSignal<bool>, no_sources: RwSignal<bool>, draft_id: String) -> impl IntoView {
     let draft_id = StoredValue::new(draft_id);
     let pop = RwSignal::new(None::<(usize, f64, f64)>);
     let root = NodeRef::<leptos::html::Div>::new();
+    // comments load in the browser after the page is up, so the server and
+    // the browser render the same thing first
+    let ctick = RwSignal::new(0u32);
+    let comments = RwSignal::new(Vec::<editor::Comment>::new());
+    Effect::new(move |_| {
+        ctick.get();
+        let id = draft_id.get_value();
+        leptos::task::spawn_local(async move {
+            if let Ok(c) = editor::list_comments(id).await {
+                comments.set(c);
+            }
+        });
+    });
     let html = Memo::new(move |_| {
         let md = text.get().unwrap_or_default();
         let mut h = crate::markdown::to_html(&md);
@@ -4854,6 +4933,19 @@ fn DraftFacts(text: RwSignal<Option<String>>, claims: RwSignal<Vec<ClaimSt>>, di
                 }
             }
         });
+        // comments: the quoted passage, outlined in grey
+        for c in comments.get().iter().filter(|c| !c.resolved) {
+            let needle = esc(&c.quote);
+            if needle.chars().count() < 3 { continue; }
+            if let Some(at) = h.find(&needle) {
+                let opened = h[..at].matches("<mark").count();
+                let closed = h[..at].matches("</mark>").count();
+                let inside_tag = h[..at].rfind('<') > h[..at].rfind('>');
+                if opened == closed && !inside_tag {
+                    h.replace_range(at..at + needle.len(), &format!("<mark class=\"dv-c\" title=\"{}: {}\">{needle}</mark>", esc(&c.author).replace('"', "&quot;"), esc(&c.body).replace('"', "&quot;")));
+                }
+            }
+        }
         h
     });
     let open_at = move |i: usize| {
@@ -4895,7 +4987,8 @@ fn DraftFacts(text: RwSignal<Option<String>>, claims: RwSignal<Vec<ClaimSt>>, di
     let keep = move |i: usize| { claims.update(|cs| if let Some(x) = cs.get_mut(i) { x.st = 3; }); pop.set(None); };
     let reopen = move |i: usize| { claims.update(|cs| if let Some(x) = cs.get_mut(i) { x.st = 0; x.fix = None; }); pop.set(None); };
     let n_open = move || claims.with(|cs| cs.iter().filter(|c| c.st != 3).count());
-    let has = move || claims.with(|cs| !cs.is_empty());
+    let open_comments = move || comments.get();
+    let has = move || claims.with(|cs| !cs.is_empty()) || !open_comments().is_empty();
 
     view! {
         <div class="dv" data-rail=move || has().then_some("")>
@@ -4923,12 +5016,13 @@ fn DraftFacts(text: RwSignal<Option<String>>, claims: RwSignal<Vec<ClaimSt>>, di
                                     (2, Some("wrong")) => "The web says otherwise",
                                     (2, _) => "Nothing certain found",
                                     (1, _) => "Searching the web…",
+                                    _ if no_sources.get_untracked() => "Not checked: no sources stored",
                                     _ => "Not found in the sources",
                                 }}</b>
                                 <button type="button" class="dv-x" aria-label="Close" on:click=move |_| pop.set(None)>"×"</button>
                             </div>
                             <p class="dv-pop__q">{c.text.clone()}</p>
-                            {(c.st == 0).then(|| view! { <p class="bf-k">"The pages that rank don't state it. Check it before publishing."</p> })}
+                            {(c.st == 0).then(|| view! { <p class="bf-k">{if no_sources.get_untracked() { "No ranking page was stored to compare it with. Check it before publishing." } else { "The pages that rank don't state it. Check it before publishing." }}</p> })}
                             {c.err.clone().map(|e| view! { <p class="error">{e}</p> })}
                             {f.clone().filter(|_| c.st == 2).map(|f| view! {
                                 <div class="dv-found">
@@ -4960,13 +5054,15 @@ fn DraftFacts(text: RwSignal<Option<String>>, claims: RwSignal<Vec<ClaimSt>>, di
             </div>
             {move || has().then(|| view! {
                 <aside class="dv-rail">
-                    <h4>"To check before publishing"</h4>
-                    <span class="bf-k">{move || format!("{} open of {} not found in the sources", n_open(), claims.with(|c| c.len()))}</span>
+                    {move || claims.with(|c| !c.is_empty()).then(|| view! {
+                        <h4>"To check before publishing"</h4>
+                        <span class="bf-k">{move || if no_sources.get() { format!("{} open of {} unchecked: no sources stored", n_open(), claims.with(|c| c.len())) } else { format!("{} open of {} not found in the sources", n_open(), claims.with(|c| c.len())) }}</span>
+                    })}
                     <ul>
                         {move || claims.get().into_iter().enumerate().map(|(i, c)| view! {
                             <li data-st=c.st on:click=move |_| open_at(i)>
                                 <i></i>
-                                <span>{c.text.clone()}<em>{match c.st { 3 if c.text != c.was => "replaced".to_string(), 3 => "kept".into(), 2 => "searched · decide".into(), 1 => "searching…".into(), _ => "not found in the sources".into() }}</em></span>
+                                <span>{c.text.clone()}<em>{match c.st { 3 if c.text != c.was => "replaced".to_string(), 3 => "kept".into(), 2 => "searched · decide".into(), 1 => "searching…".into(), _ if no_sources.get_untracked() => "unchecked".into(), _ => "not found in the sources".into() }}</em></span>
                             </li>
                         }).collect_view()}
                     </ul>
@@ -4982,6 +5078,28 @@ fn DraftFacts(text: RwSignal<Option<String>>, claims: RwSignal<Vec<ClaimSt>>, di
                                     {format!("Replace all {n} the web corrected")}
                                 </button>
                             }
+                        })
+                    }}
+                    {move || {
+                        let cs = open_comments();
+                        (!cs.is_empty()).then(|| view! {
+                            <h4 class="dv-ch">"Comments"</h4>
+                            <ul class="dv-cm">
+                                {cs.into_iter().map(|c| {
+                                    let (id, done) = (c.id.clone(), c.resolved);
+                                    view! {
+                                        <li data-done=done.then_some("")>
+                                            <q>{c.quote.chars().take(90).collect::<String>()}</q>
+                                            <p>{c.body.clone()}</p>
+                                            <span class="bf-k">{format!("{} · {}", c.author, c.age)}</span>
+                                            <button type="button" class="bf-btn" on:click=move |_| {
+                                                let id = id.clone();
+                                                leptos::task::spawn_local(async move { let _ = editor::resolve_comment(id, !done).await; ctick.update(|t| *t += 1); });
+                                            }>{if done { "Reopen" } else { "Resolve" }}</button>
+                                        </li>
+                                    }
+                                }).collect_view()}
+                            </ul>
                         })
                     }}
                     <button type="button" class="bf-btn dv-all" disabled=move || n_open() == 0
@@ -5013,14 +5131,17 @@ fn DraftView(draft: Draft, open: bool) -> impl IntoView {
     // this so it stays true while typing.
     let text = RwSignal::new(draft.content.clone());
     let editing = RwSignal::new(false);
+    let revising = RwSignal::new(false);
     let save = ServerAction::<SaveDraft>::new();
     let draft_id = StoredValue::new(draft.id.clone());
     // the fact check, and what the reader has done with each doubt
     let check = ServerAction::<CheckDraft>::new();
     let claims = RwSignal::new(Vec::<ClaimSt>::new());
     let dirty = RwSignal::new(false);
+    let no_sources = RwSignal::new(false);
     Effect::new(move |_| {
         if let Some(Ok(c)) = check.value().get() {
+            no_sources.set(c.sources == 0);
             claims.set(c.unbacked.iter().map(|u| ClaimSt { text: u.text.clone(), was: u.text.clone(), st: 0, fix: None, err: None }).collect());
         }
     });
@@ -5037,6 +5158,19 @@ fn DraftView(draft: Draft, open: bool) -> impl IntoView {
                 <span class="kind">{label}</span>
                 <span class=format!("badge badge-{}", draft.status)>{draft.status.clone()}</span>
                 <span class="count">{model}</span>
+                <span class="dh-acts">
+                {(draft.status == "done" && open).then(|| view! {
+                    <button type="button" class="csv" data-on=move || editing.get().then_some("") on:click=move |_| editing.update(|e| *e = !*e)>
+                        {move || if editing.get() { "Close editor" } else { "Edit" }}
+                    </button>
+                    <button type="button" class="csv" data-on=move || revising.get().then_some("") on:click=move |_| revising.update(|r| *r = !*r)>"Revise with AI"</button>
+                    <button type="button" class="csv" disabled=move || check.pending().get()
+                        title="Look for every figure and attribution in the pages that rank"
+                        on:click=move |_| { check.dispatch(CheckDraft { draft_id: draft_id.get_value() }); }>
+                        {move || if check.pending().get() { "Checking…" } else if check.value().get().is_some() { "Check again" } else { "Check facts" }}
+                    </button>
+                    <span class="dh-sep"></span>
+                })}
                 {(draft.status == "done").then(|| view! {
                     <a class="csv" href=href download>"Download"</a>
                 })}
@@ -5051,6 +5185,7 @@ fn DraftView(draft: Draft, open: bool) -> impl IntoView {
                         "Schema"
                     </a>
                 })}
+                </span>
             </div>
             {draft.error.clone().map(|e| view! { <p class="error">{e}</p> })}
             {draft.instruction.clone().map(|i| view! {
@@ -5058,7 +5193,7 @@ fn DraftView(draft: Draft, open: bool) -> impl IntoView {
                     <span class="kind">"Revised:"</span>" "{i}
                 </p>
             })}
-            {(draft.status == "done").then(|| view! { <ReviseForm draft_id=draft.id.clone()/> })}
+            {(draft.status == "done").then(|| view! { <ReviseForm draft_id=draft.id.clone() open=revising/> })}
             // What an answer engine can do with this text. Reported as counts
             // rather than a score: a score invites writing for the number, which
             // is the keyword-density mistake in a new costume.
@@ -5072,31 +5207,26 @@ fn DraftView(draft: Draft, open: bool) -> impl IntoView {
                 let e = crate::aeo::evidence(&c);
                 let q = crate::aeo::quotability(&c);
                 let weak: Vec<_> = q.weak().into_iter().cloned().collect();
+                let sourced = e.attributions + e.quotations;
                 view! {
-                    <div class="aeo-check">
-                        <span class="metric">
-                            <b>{q.standalone()}</b>"/"{q.total()}" sections open with the answer"
-                        </span>
-                        <span class="metric">
-                            <b>{e.number_share()}"%"</b>" of sentences carry a figure"
-                        </span>
-                        <span class=if e.attributions + e.quotations == 0 { "metric warn" } else { "metric" }>
-                            <b>{e.attributions + e.quotations}</b>" sourced or quoted claims"
-                        </span>
+                    <div class="aeo-check dq">
+                        <div class="dq-n">
+                            <div><b>{format!("{}/{}", q.standalone(), q.total())}</b><span>"sections open with the answer"</span></div>
+                            <div><b>{format!("{}%", e.number_share())}</b><span>"sentences carry a figure"</span></div>
+                            <div><b data-warn=(sourced == 0).then_some("")>{sourced}</b><span>"sourced or quoted claims"</span></div>
+                        </div>
                         {e.needs_attribution().then(|| view! {
-                            <p class="hint">
-                                "Nothing here is attributed. Named sources and direct quotes are \
-                                 the two changes with the largest measured effect on being cited."
-                            </p>
+                            <p class="dq-hint">"Nothing here is attributed. Named sources and direct quotes are the two changes with the largest measured effect on being cited."</p>
                         })}
-                        <button type="button" class="check-btn" disabled=move || check.pending().get()
-                            title="Look for every figure and attribution in the pages that rank"
-                            on:click=move |_| { check.dispatch(CheckDraft { draft_id: draft_id.get_value() }); }>
-                            {move || if check.pending().get() { "Checking…" } else if check.value().get().is_some() { "Check again" } else { "Check facts" }}
-                        </button>
                         {move || check.value().get().and_then(|r| r.err()).map(|e| view! { <p class="error">{plain_error(&e)}</p> })}
-                        {move || check.value().get().and_then(|r| r.ok()).filter(|c| c.sources == 0).map(|_| view! {
-                            <p class="hint">"No competitor text stored for this brief. Research it again and the check will have something to compare against."</p>
+                        {move || check.value().get().and_then(|r| r.ok()).map(|c| view! {
+                            <p class="dq-hint" data-on="">{match (c.sources, c.total, c.unbacked.len()) {
+                                (_, 0, _) => "No figures or attributed claims in this draft, so there is nothing to check.".to_string(),
+                                (0, _, 1) => "No ranking page's text was stored for this brief, so nothing could be compared: the one claim with a figure is unchecked. Search it on the web from the list beside the article.".to_string(),
+                                (0, _, n) => format!("No ranking page's text was stored for this brief, so nothing could be compared: all {n} claims with a figure are unchecked. Search them on the web from the list beside the article."),
+                                (_, t, 0) => format!("All {t} claims were found in the {} pages that rank.", c.sources),
+                                (_, t, n) => format!("{} of {t} claims found in the {} pages that rank. The other {n} are marked in the text.", c.backed, c.sources),
+                            }}</p>
                         })}
                         {(!weak.is_empty()).then(|| view! {
                             <ul class="weak-list">
@@ -5114,11 +5244,37 @@ fn DraftView(draft: Draft, open: bool) -> impl IntoView {
             // A full article takes a minute or two on a real model (measured at
             // 98s for ~11k characters), so an empty box would read as a broken
             // page. Say what is happening and give an honest duration.
-            {working.then(|| view! {
-                <p class="draft-waiting">
-                    <span class="spinner"></span>
-                    {waiting}
-                </p>
+            {working.then(|| {
+                // the model reports nothing while it writes, so progress is
+                // time against the measured duration: ~100 s for an article,
+                // ~30 s for a FAQ; it slows near the end rather than lying
+                let expected = if is_faq { 35.0 } else { 100.0 };
+                let queued = draft.status == "pending";
+                let base = draft.elapsed.unwrap_or(0) as f64;
+                let secs = RwSignal::new(base);
+                #[cfg(feature = "hydrate")]
+                if !queued {
+                    if let Ok(h) = leptos::leptos_dom::helpers::set_interval_with_handle(move || secs.update(|s| *s += 1.0), std::time::Duration::from_secs(1)) {
+                        on_cleanup(move || h.clear());
+                    }
+                }
+                let pct = move || if queued { 0.0 } else { 96.0 * (1.0 - (-secs.get() / (expected * 0.55)).exp()) + 2.0 };
+                let stage = move || {
+                    let p = pct();
+                    if queued { "Waiting for the writer" }
+                    else if p < 12.0 { "Reading the brief" }
+                    else if p < 80.0 { if is_faq { "Answering the questions" } else { "Writing the sections" } }
+                    else { "Finishing and checking" }
+                };
+                view! {
+                    <div class="dp" data-wait=queued.then_some("")>
+                        <div class="dp-t">
+                            <span><b>{stage}</b><em>{waiting}</em></span>
+                            <span class="dp-n">{move || if queued { "queued".to_string() } else { format!("{:.0}% · {}s", pct(), secs.get() as i64) }}</span>
+                        </div>
+                        <div class="dp-bar"><i style=move || format!("width:{:.1}%", pct())></i></div>
+                    </div>
+                }
             })}
             // Older drafts collapse to a summary line: they are kept for
             // comparison, not for re-reading, and expanding them all pushed the
@@ -5129,38 +5285,12 @@ fn DraftView(draft: Draft, open: bool) -> impl IntoView {
                     view! {
                         {move || if editing.get() {
                             view! {
-                                <textarea class="draft-editor"
-                                          prop:value=move || text.get().unwrap_or_default()
-                                          on:input=move |ev| text.set(Some(event_target_value(&ev)))
-                                          rows="24" spellcheck="true"></textarea>
-                                <div class="revise-actions">
-                                    <button class="brief-submit"
-                                            disabled=move || save.pending().get()
-                                            on:click=move |_| {
-                                                save.dispatch(SaveDraft {
-                                                    draft_id: draft_id.get_value(),
-                                                    content: text.get().unwrap_or_default(),
-                                                });
-                                            }>
-                                        {move || if save.pending().get() { "Saving..." } else { "Save as new version" }}
-                                    </button>
-                                    <button class="research" on:click=move |_| editing.set(false)>"Done"</button>
-                                    <span class="hint">
-                                        "Saving keeps the original and adds an edited version above it."
-                                    </span>
-                                </div>
-                                {move || save.value().get().and_then(|r| r.err()).map(|e| view! {
-                                    <p class="error">{e.to_string()}</p>
-                                })}
-                                {move || save.value().get().and_then(|r| r.ok()).map(|_| view! {
-                                    <p class="hint">"Saved."</p>
-                                })}
+                                <editor::DraftEditor text draft_id=draft_id.get_value() on_close=Callback::new(move |_saved: bool| editing.set(false))/>
                             }.into_any()
                         } else {
                             view! {
-                                <DraftFacts text claims dirty draft_id=draft_id.get_value()/>
+                                <DraftFacts text claims dirty no_sources draft_id=draft_id.get_value()/>
                                 <div class="dv-edit">
-                                    <button class="research edit-btn" on:click=move |_| editing.set(true)>"Edit"</button>
                                     {move || dirty.get().then(|| view! {
                                         <button class="bf-btn bf-btn--primary" disabled=move || save.pending().get()
                                             on:click=move |_| { save.dispatch(SaveDraft { draft_id: draft_id.get_value(), content: text.get().unwrap_or_default() }); }>
@@ -5233,42 +5363,93 @@ fn BriefPage() -> impl IntoView {
 /// Hidden unless two or more sources have a finished run for this keyword.
 #[component]
 fn SourceOverlapView(id: String) -> impl IntoView {
+    let sid = StoredValue::new(id.clone());
     let data = Resource::new(move || id.clone(), source_comparison);
 
     view! {
         <Suspense fallback=|| ()>
             {move || data.get().and_then(|r| r.ok()).flatten().map(|o| {
                 let n = o.sources.len();
-                let labels: Vec<&'static str> =
-                    o.sources.iter().map(|s| Source::parse(s).label()).collect();
+                let labels: Vec<&'static str> = o.sources.iter().map(|s| Source::parse(s).label()).collect();
+                let ins = o.insight();
+                let seed = o.keyword.clone();
+                let pct = |a: f64, b: f64| if b > 0.0 { (a / b * 100.0).round() as i64 } else { 0 };
+                let share = pct(ins.shared as f64, ins.phrases as f64);
+                let dshare = pct(ins.shared_demand as f64, ins.demand as f64);
+                let clean = |v: &[Suggestion]| -> Vec<Suggestion> { v.iter().filter(|x| !crate::domain::is_noise(&seed, x)).cloned().collect() };
+                let by_vol = |mut v: Vec<Suggestion>| { v.sort_by_key(|x| std::cmp::Reverse(x.search_volume.unwrap_or(0))); v };
+                let only_of = |k: &str| o.only.iter().find(|x| x.0 == k).map(|x| clean(&x.1)).unwrap_or_default();
+                let has_yt = o.sources.iter().any(|x| x == "youtube");
+                // where each engine leans: which one offers the most phrases of its own
+                let lead = ins.only.iter().max_by_key(|x| x.1).map(|x| (Source::parse(&x.0).label(), x.1));
+                let lead_txt = lead.map(|(l, k)| format!(" {l} adds the most of its own: {k} phrases no other engine suggests.")).unwrap_or_default();
+                let noise_txt = if ins.noise > 0 { format!(" {} letter-by-letter completions without searches are set aside.", ins.noise) } else { String::new() };
+
+                // opportunities, each a short list to tick for briefs
+                let mut opps: Vec<(&'static str, String, Vec<Suggestion>)> = Vec::new();
+                let safe: Vec<Suggestion> = by_vol(clean(&o.shared)).into_iter().take(5).collect();
+                if !safe.is_empty() {
+                    opps.push(("Safe bets", "Wanted on every engine, most searched first. Brief these first.".into(), safe));
+                }
+                if has_yt {
+                    let vid: Vec<Suggestion> = only_of("youtube").into_iter().take(5).collect();
+                    if !vid.is_empty() {
+                        opps.push(("Video topics", "Suggested only on YouTube: people look for these to watch.".into(), vid));
+                    }
+                    let gap: Vec<Suggestion> = by_vol(only_of("google")).into_iter().filter(|x| x.search_volume.unwrap_or(0) > 0).take(5).collect();
+                    if !gap.is_empty() {
+                        opps.push(("Video gap", "Searched on Google, never suggested on YouTube: room for a video nobody made.".into(), gap));
+                    }
+                }
+                if o.sources.iter().any(|x| x == "bing") {
+                    let b: Vec<Suggestion> = only_of("bing").into_iter().take(5).collect();
+                    if !b.is_empty() {
+                        opps.push(("Only on Bing", "A different, often older and desktop audience; worth a line if it fits.".into(), b));
+                    }
+                }
+                let seed_l = StoredValue::new(seed.clone());
                 view! {
-                    <section class="overlap" id="engines">
-                        <h2>
-                            "Across engines"
-                            <span class="count">{labels.join(" · ")}</span>
-                        </h2>
-                        <p class="hint">
-                            "Each engine's suggestions reflect its own audience. A phrase all \
-                             of them offer has demand everywhere; one only YouTube offers is a \
-                             video topic."
-                        </p>
+                    <section class="overlap ov2" id="engines">
+                        <div class="ov2-vd">
+                            <span class="bf-k">{format!("Across engines · {}", labels.join(" · "))}</span>
+                            <p><em>{format!("{share}% of the phrases appear on all {n} engines")}</em>{format!(", and they carry {dshare}% of the measured demand.{lead_txt}{noise_txt}")}</p>
+                        </div>
+                        <div class="ov2-nums">
+                            <div><b>{ins.shared}</b><span>{format!("on all {n} engines")}</span></div>
+                            {ins.only.iter().map(|(k, c, _)| view! { <div><b>{*c}</b><span>{format!("only {}", Source::parse(k).label())}</span></div> }).collect_view()}
+                            <div><b>{format_volume(ins.shared_demand)}</b><span>"searches a month, shared phrases"</span></div>
+                        </div>
+                        {(!opps.is_empty()).then(|| view! {
+                            <div class="ov2-opps">
+                                {opps.into_iter().map(|(t, why, list)| view! {
+                                    <div class="ov2-o">
+                                        <h4>{t}</h4>
+                                        <p>{why}</p>
+                                        <ul>{list.into_iter().map(|x| view! {
+                                            <li><label>
+                                                <input type="checkbox" class="pick" value=x.text.clone() aria-label=format!("Brief {}", x.text)/>
+                                                <span>{x.text.clone()}</span>
+                                                <em>{x.search_volume.filter(|v| *v > 0).map(format_volume).unwrap_or_default()}</em>
+                                            </label></li>
+                                        }).collect_view()}</ul>
+                                    </div>
+                                }).collect_view()}
+                            </div>
+                        })}
+                        <EngineTopics o=o.clone()/>
+                        <EngineChangeView id=sid.get_value() shared=o.shared.iter().map(|x| x.text.clone()).collect()/>
+                        <h3 class="ov2-h">"Every phrase, by engine" <span class="bf-k">"tick any to brief it · Create brief at the bottom of the page"</span></h3>
                         <div class="overlap-grid">
                             <div class="overlap-col shared">
-                                <h3>
-                                    {format!("All {n} agree")}
-                                    <span class="col-count">{o.shared.len()}</span>
-                                </h3>
-                                <OverlapList items=o.shared/>
+                                <h3>{format!("All {n} agree")}<span class="col-count">{o.shared.len()}</span></h3>
+                                <OverlapList items=o.shared seed=seed_l.get_value()/>
                             </div>
                             {o.only.into_iter().map(|(source, items)| {
                                 let label = Source::parse(&source).label();
                                 view! {
                                     <div class=format!("overlap-col only-{source}")>
-                                        <h3>
-                                            {format!("Only {label}")}
-                                            <span class="col-count">{items.len()}</span>
-                                        </h3>
-                                        <OverlapList items/>
+                                        <h3>{format!("Only {label}")}<span class="col-count">{items.len()}</span></h3>
+                                        <OverlapList items seed=seed_l.get_value()/>
                                     </div>
                                 }
                             }).collect_view()}
@@ -6250,33 +6431,124 @@ fn YoutubeCheckView(check: YoutubeCheck, button: AnyView) -> impl IntoView {
     }
 }
 
+/// The phrases grouped into topics, and which engine each topic lives on.
 #[component]
-fn OverlapList(items: Vec<Suggestion>) -> impl IntoView {
+fn EngineTopics(o: SourceOverlap) -> impl IntoView {
+    let seed = o.keyword.clone();
+    // phrase -> bucket: "all", or the one engine that offers it
+    let mut bucket: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut items: Vec<Suggestion> = Vec::new();
+    for s in o.shared.iter().filter(|s| !crate::domain::is_noise(&seed, s)) {
+        bucket.insert(s.text.to_lowercase(), "all".into());
+        items.push(s.clone());
+    }
+    for (k, v) in &o.only {
+        for s in v.iter().filter(|s| !crate::domain::is_noise(&seed, s)) {
+            bucket.insert(s.text.to_lowercase(), k.clone());
+            items.push(s.clone());
+        }
+    }
+    let mut keys: Vec<String> = vec!["all".into()];
+    keys.extend(o.only.iter().map(|x| x.0.clone()));
+    let mut clusters: Vec<crate::aeo::Cluster> = crate::aeo::cluster(&seed, &items).into_iter().filter(|c| c.len() >= 3).collect();
+    clusters.sort_by_key(|c| std::cmp::Reverse(c.len()));
+    clusters.truncate(10);
+    let label = |k: &str| if k == "all" { "every engine".to_string() } else { Source::parse(k).label().to_string() };
+    let rows: Vec<(String, usize, i64, Vec<(String, usize)>, String)> = clusters.iter().map(|c| {
+        let counts: Vec<(String, usize)> = keys.iter().map(|k| (k.clone(), c.phrases.iter().filter(|p| bucket.get(&p.text.to_lowercase()) == Some(k)).count())).collect();
+        let n = c.len().max(1);
+        let top = counts.iter().max_by_key(|x| x.1).cloned().unwrap_or_default();
+        let lean = if top.1 * 10 >= n * 6 { format!("mostly {}", label(&top.0)) } else { "spread across engines".to_string() };
+        (c.label.clone(), c.len(), c.volume, counts, lean)
+    }).collect();
+    let keys_l = keys.clone();
+    (!rows.is_empty()).then(|| view! {
+        <div class="ov2-sec">
+            <h3 class="ov2-h">"Topics by engine" <span class="bf-k">"the same phrases grouped into topics: where each topic is searched"</span></h3>
+            <div class="ov2-lg">{keys_l.iter().map(|k| view! { <span><i data-k=k.clone()></i>{label(k)}</span> }).collect_view()}</div>
+            <div class="ov2-tt">
+                {rows.into_iter().map(|(name, n, vol, counts, lean)| view! {
+                    <div class="ov2-tr">
+                        <span class="ov2-tn" title=name.clone()><b>{name.clone()}</b><small>{format!("{n} phrases{}", if vol > 0 { format!(" · {} / mo", format_volume(vol)) } else { String::new() })}</small></span>
+                        <span class="ov2-sb">{counts.into_iter().filter(|c| c.1 > 0).map(|(k, c)| view! { <i data-k=k style=format!("flex:{c} 1 0") title=format!("{c}")></i> }).collect_view()}</span>
+                        <span class="ov2-lean">{lean}</span>
+                    </div>
+                }).collect_view()}
+            </div>
+        </div>
+    })
+}
+
+/// What changed on each engine since its previous run, and which new
+/// phrases are now offered everywhere: topics that are spreading.
+#[component]
+fn EngineChangeView(id: String, shared: Vec<String>) -> impl IntoView {
+    let data = Resource::new(move || id.clone(), engines_change);
+    view! {
+        <Suspense fallback=|| ()>
+            {move || data.get().and_then(|r| r.ok()).filter(|v| !v.is_empty()).map(|v| {
+                let spread: Vec<String> = v.iter().flat_map(|c| c.added.iter().map(|a| a.0.clone()))
+                    .filter(|t| shared.iter().any(|s| s.eq_ignore_ascii_case(t))).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+                view! {
+                    <div class="ov2-sec">
+                        <h3 class="ov2-h">"Since the last runs" <span class="bf-k">"new suggestions per engine, noise set aside"</span></h3>
+                        {(!spread.is_empty()).then(|| view! {
+                            <p class="ov2-spread"><em>{format!("{} new on all engines:", spread.len())}</em>" "{spread.iter().take(8).cloned().collect::<Vec<_>>().join(", ")}</p>
+                        })}
+                        <div class="ov2-ch">
+                            {v.into_iter().map(|c| view! {
+                                <div class="ov2-o">
+                                    <h4>{Source::parse(&c.source).label()}<span class="bf-k">{format!(" · vs {}", c.since)}</span></h4>
+                                    <p>{format!("{} new, {} gone", c.added.len(), c.removed)}</p>
+                                    <ul>{c.added.iter().take(6).map(|(t, vol)| view! {
+                                        <li><label><input type="checkbox" class="pick" value=t.clone()/><span>{t.clone()}</span><em>{vol.filter(|x| *x > 0).map(format_volume).unwrap_or_default()}</em></label></li>
+                                    }).collect_view()}</ul>
+                                    {(c.added.is_empty()).then(|| view! { <p class="bf-k">"No new phrases."</p> })}
+                                </div>
+                            }).collect_view()}
+                        </div>
+                    </div>
+                }
+            })}
+        </Suspense>
+    }
+}
+
+#[component]
+fn OverlapList(items: Vec<Suggestion>, seed: String) -> impl IntoView {
     const PREVIEW: usize = 12;
     let open = RwSignal::new(false);
-    let total = items.len();
+    let show_noise = RwSignal::new(false);
+    // noise last and hidden until asked for: letter completions are not topics
+    let (real, noise): (Vec<Suggestion>, Vec<Suggestion>) = items.into_iter().partition(|s| !crate::domain::is_noise(&seed, s));
+    let total = real.len();
+    let n_noise = noise.len();
+    let row = |s: Suggestion, hidden: Box<dyn Fn() -> bool + Send + Sync>, noisy: bool| {
+        let vol = s.search_volume.filter(|v| *v > 0).map(|v| view! { <span class="vol">{format_volume(v)}</span> });
+        view! {
+            <li class:hidden-item=hidden data-noise=noisy.then_some("")>
+                <label class="ov2-row"><input type="checkbox" class="pick" value=s.text.clone() aria-label=format!("Brief {}", s.text)/><span>{s.text.clone()}</span></label>
+                {vol}
+            </li>
+        }
+    };
     view! {
         <ul class="q-list">
-            {items.into_iter().enumerate().map(|(i, s)| {
-                let vol = s.search_volume.map(|v| view! {
-                    <span class="vol">{format_volume(v)}</span>
-                });
-                let bing = s.bing_volume.map(|v| view! {
-                    <span class="vol bing" title="on Bing">{format!("{} Bing", format_volume(v))}</span>
-                });
-                view! {
-                    <li class:hidden-item=move || { i >= PREVIEW && !open.get() }>
-                        {s.text.clone()} {vol} {bing}
-                    </li>
-                }
-            }).collect_view()}
+            {real.into_iter().enumerate().map(|(i, s)| row(s, Box::new(move || i >= PREVIEW && !open.get()), false)).collect_view()}
+            {noise.into_iter().map(|s| row(s, Box::new(move || !show_noise.get()), true)).collect_view()}
         </ul>
-        {(total > PREVIEW).then(|| view! {
-            <button class="expand" on:click=move |_| open.update(|o| *o = !*o)>
-                {move || if open.get() { "Show less".to_string() }
-                         else { format!("+{} more", total - PREVIEW) }}
-            </button>
-        })}
+        <div class="ov2-more">
+            {(total > PREVIEW).then(|| view! {
+                <button class="expand" on:click=move |_| open.update(|o| *o = !*o)>
+                    {move || if open.get() { "Show less".to_string() } else { format!("+{} more", total - PREVIEW) }}
+                </button>
+            })}
+            {(n_noise > 0).then(|| view! {
+                <button class="ov2-noise" title="Completions of single letters with no measured searches" on:click=move |_| show_noise.update(|v| *v = !*v)>
+                    {move || if show_noise.get() { "Hide noise".to_string() } else { format!("+{n_noise} noise") }}
+                </button>
+            })}
+        </div>
     }
 }
 

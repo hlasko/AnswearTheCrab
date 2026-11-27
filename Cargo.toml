@@ -41,6 +41,7 @@ uuid = { version = "1", features = ["v4", "serde"], optional = true }
 chrono = { version = "0.4", features = ["serde"], optional = true }
 sha2 = { version = "0.10", optional = true }
 hex = { version = "0.4", optional = true }
+chacha20poly1305 = { version = "0.10", optional = true }
 rand = { version = "0.8", optional = true }
 jsonwebtoken = { version = "9", optional = true }
 
@@ -57,7 +58,7 @@ web-sys = { version = "0.3", optional = true, features = [
     "DomRect", "CssStyleDeclaration", "ImageData", "Path2d", "MediaQueryList",
     "Event", "EventTarget", "MouseEvent", "PointerEvent", "KeyboardEvent", "HtmlLinkElement",
     "HtmlHeadElement", "DomStringMap", "Location", "UrlSearchParams", "History",
-    "Navigator", "Clipboard",
+    "Navigator", "Clipboard", "HtmlDocument", "Selection", "Range", "Text", "HtmlCollection",
 ] }
 wasm-bindgen-futures = { version = "0.4", optional = true }
 send_wrapper = { version = "0.6", optional = true }
@@ -83,6 +84,7 @@ ssr = [
     "dep:apalis",
     "dep:apalis-sql",
     "dep:reqwest",
+    "dep:chacha20poly1305",
     "dep:futures",
     "dep:dotenvy",
     "dep:tracing",

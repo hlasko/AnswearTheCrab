@@ -64,6 +64,9 @@ async fn main() -> anyhow::Result<()> {
         include_str!("../migrations/0027_brief_progress.sql"),
         include_str!("../migrations/0028_articles.sql"),
         include_str!("../migrations/0029_people.sql"),
+        include_str!("../migrations/0030_connectors.sql"),
+        include_str!("../migrations/0031_comments.sql"),
+        include_str!("../migrations/0032_draft_started.sql"),
     ] {
         sqlx::raw_sql(sql).execute(&pool).await?;
     }

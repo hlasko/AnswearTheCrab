@@ -39,12 +39,21 @@ pub struct ArticleItem {
     /// Whether Perplexity cited the page at the last check
     pub cited: Option<bool>,
     pub updated: String,
+    /// The month the topic's searches peak, when it has a clear season
+    #[serde(default)]
+    pub peak: Option<String>,
+    /// YYYY-MM-DD: seven weeks before the next peak, time for Google to rank it
+    #[serde(default)]
+    pub suggest: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ArticlesOverview {
     pub items: Vec<ArticleItem>,
     pub can_write: bool,
+    /// YYYY-MM-DD on the server, so the calendar opens on this month
+    #[serde(default)]
+    pub today: String,
 }
 
 /// Every article of the project. Briefs without an article get one here,
@@ -135,6 +144,26 @@ pub async fn list_articles() -> Result<ArticlesOverview, ServerFnError> {
     .await
     .map_err(err)?;
 
+    // the season: twelve months of the topic's own phrase, from its research
+    let seasons: Vec<(uuid::Uuid, String, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+        "select distinct on (a.id) a.id, sg.monthly::text, s.created_at
+           from articles a
+           join briefs b on b.id = a.brief_id
+           join searches s on s.id = b.search_id
+           join suggestions sg on sg.search_id = s.id and lower(trim(sg.text)) = lower(trim(a.topic))
+          where a.project_id = $1 and sg.monthly is not null
+          order by a.id, s.created_at desc",
+    )
+    .bind(project)
+    .fetch_all(&st.pool)
+    .await
+    .map_err(err)?;
+    let today = chrono::Utc::now().date_naive();
+    let season = |id: &uuid::Uuid| -> (Option<String>, Option<String>) {
+        let Some((_, m, at)) = seasons.iter().find(|x| &x.0 == id) else { return (None, None) };
+        season_of(&serde_json::from_str::<Vec<i64>>(m).unwrap_or_default(), at.date_naive(), today)
+    };
+
     Ok(ArticlesOverview {
         items: rows
             .into_iter()
@@ -151,10 +180,42 @@ pub async fn list_articles() -> Result<ArticlesOverview, ServerFnError> {
                 rank: r.9,
                 cited: r.10,
                 updated: ssr::humanise_age(r.11),
+                peak: season(&r.0).0,
+                suggest: season(&r.0).1,
             })
             .collect(),
         can_write,
+        today: today.format("%Y-%m-%d").to_string(),
     })
+}
+
+/// The month a topic peaks in and the day to publish for it: seven weeks
+/// ahead of the next peak. None when the twelve months show no clear season
+/// (a peak under a quarter above the median is weather, not a season).
+#[cfg(feature = "ssr")]
+fn season_of(monthly: &[i64], measured: chrono::NaiveDate, today: chrono::NaiveDate) -> (Option<String>, Option<String>) {
+    use chrono::{Datelike, Months, NaiveDate};
+    if monthly.len() != 12 {
+        return (None, None);
+    }
+    let mut sorted = monthly.to_vec();
+    sorted.sort();
+    let median = sorted[6].max(1);
+    let Some((i, &top)) = monthly.iter().enumerate().max_by_key(|(_, v)| **v) else { return (None, None) };
+    if top * 4 < median * 5 {
+        return (None, None);
+    }
+    // the last value is the month before the research ran
+    let Some(first) = NaiveDate::from_ymd_opt(measured.year(), measured.month(), 1) else { return (None, None) };
+    let Some(peak) = first.checked_sub_months(Months::new((12 - i) as u32)) else { return (None, None) };
+    // the next peak at least two weeks away; closer than seven weeks means
+    // publish as soon as possible rather than wait a year
+    let mut next = peak;
+    while next < today + chrono::Duration::days(14) {
+        match next.checked_add_months(Months::new(12)) { Some(n) => next = n, None => return (None, None) }
+    }
+    let best = (next - chrono::Duration::days(49)).max(today);
+    (Some(next.format("%B").to_string()), Some(best.format("%Y-%m-%d").to_string()))
 }
 
 /// Changes an article's status, owner or date. Empty strings clear a field.
@@ -403,6 +464,113 @@ fn ShareCard(id: String, title: String, on_close: Callback<()>) -> impl IntoView
     }
 }
 
+/// "Laptop bez systemu: czy warto?" as "laptop-bez-systemu-czy-warto"
+fn slugify(t: &str) -> String {
+    let map = |c: char| match c {
+        'ą' => 'a', 'ć' => 'c', 'ę' => 'e', 'ł' => 'l', 'ń' => 'n', 'ó' => 'o', 'ś' => 's', 'ź' | 'ż' => 'z',
+        'ä' => 'a', 'ö' => 'o', 'ü' => 'u', 'é' | 'è' => 'e', 'á' | 'à' => 'a', 'í' => 'i', 'ú' => 'u',
+        c => c,
+    };
+    let s: String = t.to_lowercase().chars().map(map).map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    s.split('-').filter(|w| !w.is_empty()).take(10).collect::<Vec<_>>().join("-")
+}
+
+/// Sends an article out: through a connected CMS or webhook, or by hand
+/// with the address it is already live at.
+#[component]
+fn PublishCard(id: String, title: String, date: Option<String>, on_close: Callback<bool>) -> impl IntoView {
+    let conns = Resource::new(|| (), |_| super::connectors_page::list_connectors());
+    let via = RwSignal::new(String::new());
+    let mode = RwSignal::new("draft".to_string());
+    let slug = RwSignal::new(slugify(&title));
+    let url = RwSignal::new(String::new());
+    let busy = RwSignal::new(false);
+    let msg = RwSignal::new(None::<Result<String, String>>);
+    let id = StoredValue::new(id);
+    let has_date = date.is_some();
+    let date_l = date.clone().unwrap_or_default();
+    let go = move |_| {
+        busy.set(true);
+        msg.set(None);
+        let (v, m, sl, u) = (via.get_untracked(), mode.get_untracked(), slug.get_untracked(), url.get_untracked());
+        leptos::task::spawn_local(async move {
+            let r = if v == "manual" {
+                mark_published(id.get_value(), u).await.map(|_| "Marked as published. Pages will check it every week.".to_string())
+            } else {
+                super::connectors_page::publish_article(id.get_value(), v, m, sl).await
+            };
+            msg.set(Some(r.map_err(|e| plain_error(&e))));
+            busy.set(false);
+        });
+    };
+    view! {
+        <div class="sh-ov" on:click=move |_| on_close.run(false)>
+            <div class="sh pb" role="dialog" aria-label="Publish" on:click=|e| e.stop_propagation()>
+                <h3>{format!("Publish “{title}”")}</h3>
+                <p class="bf-k">"Sends the newest finished draft. A live address goes to Pages, which checks its Google position and AI citations every week."</p>
+                <Suspense fallback=|| view! { <p class="bf-k">"Loading connectors…"</p> }>
+                    {move || conns.get().map(|r| {
+                        let list = r.map(|c| c.list).unwrap_or_default();
+                        if via.get_untracked().is_empty() {
+                            via.set(list.first().map(|c| c.kind.clone()).unwrap_or_else(|| "manual".into()));
+                        }
+                        let opts: Vec<(String, String, String)> = list.iter().map(|c| (c.kind.clone(),
+                            if c.kind == "wordpress" { "WordPress".to_string() } else { "Webhook".to_string() },
+                            crate::aeo::normalise_domain(&c.address))).collect();
+                        view! {
+                            <div class="pb-opts">
+                                {opts.into_iter().map(|(k, n, a)| {
+                                    let (k1, k2) = (k.clone(), k.clone());
+                                    view! {
+                                        <button type="button" class="pb-o" data-on=move || (via.get() == k1).then_some("") on:click=move |_| via.set(k2.clone())>
+                                            <i></i><span><b>{n}</b><small>{a}</small></span>
+                                        </button>
+                                    }
+                                }).collect_view()}
+                                <button type="button" class="pb-o" data-on=move || (via.get() == "manual").then_some("") on:click=move |_| via.set("manual".into())>
+                                    <i></i><span><b>"Already live"</b><small>"published by hand: enter its address"</small></span>
+                                </button>
+                                {list.is_empty().then(|| view! { <p class="bf-k">"No CMS connected. The owner connects WordPress or a webhook in "<a href="/connectors">"Connectors"</a>"."</p> })}
+                            </div>
+                        }
+                    })}
+                </Suspense>
+                {move || if via.get() == "manual" {
+                    view! { <label class="pb-f"><span>"Live at"</span><input type="url" class="pt-filter" placeholder="https://yoursite.pl/article" prop:value=move || url.get() on:input=move |e| url.set(event_target_value(&e))/></label> }.into_any()
+                } else {
+                    let dl = date_l.clone();
+                    view! {
+                        <label class="pb-f"><span>"As"</span>
+                            <select class="pt-kind" prop:value=move || mode.get() on:change=move |e| mode.set(event_target_value(&e))>
+                                <option value="draft">"A draft in the CMS"</option>
+                                <option value="publish">"Published now"</option>
+                                <option value="schedule" disabled=!has_date>{if has_date { format!("Scheduled for {dl}, 9:00") } else { "Scheduled (set a date first)".to_string() }}</option>
+                            </select>
+                        </label>
+                        <label class="pb-f"><span>"Address slug"</span><input class="pt-filter" prop:value=move || slug.get() on:input=move |e| slug.set(event_target_value(&e))/></label>
+                    }.into_any()
+                }}
+                {move || msg.get().map(|m| match m {
+                    Ok(t) => view! { <p class="cn-msg">{t}</p> }.into_any(),
+                    Err(e) => view! { <p class="error">{e}</p> }.into_any(),
+                })}
+                <div class="sh-foot">
+                    {move || if msg.get().is_some_and(|m| m.is_ok()) {
+                        view! { <button type="button" class="bf-btn bf-btn--primary" on:click=move |_| on_close.run(true)>"Done"</button> }.into_any()
+                    } else {
+                        view! {
+                            <button type="button" class="bf-btn" on:click=move |_| on_close.run(false)>"Cancel"</button>
+                            <button type="button" class="bf-btn bf-btn--primary" disabled=move || busy.get() || via.get().is_empty() || (via.get() == "manual" && url.get().trim().is_empty())
+                                on:click=go>{move || if busy.get() { "Sending…".to_string() } else if via.get() == "manual" { "Mark as published".to_string() } else {
+                                    match mode.get().as_str() { "publish" => "Publish now".to_string(), "schedule" => "Schedule".to_string(), _ => "Send as a draft".to_string() } }}</button>
+                        }.into_any()
+                    }}
+                </div>
+            </div>
+        </div>
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Show {
     All,
@@ -426,7 +594,7 @@ pub(super) fn ArticlesPage() -> impl IntoView {
     }
     let err = RwSignal::new(None::<String>);
     // the article whose publish form is open
-    let publishing = RwSignal::new(None::<String>);
+    let publishing = RwSignal::new(None::<(String, String, Option<String>)>);
     let dragging = RwSignal::new(None::<String>);
     // the article whose share card is open: (id, title)
     let sharing = RwSignal::new(None::<(String, String)>);
@@ -454,6 +622,9 @@ pub(super) fn ArticlesPage() -> impl IntoView {
             </header>
             {move || err.get().map(|e| view! { <p class="error">{e}</p> })}
             {move || sharing.get().map(|(id, title)| view! { <ShareCard id title on_close=Callback::new(move |_| sharing.set(None))/> })}
+            {move || publishing.get().map(|(id, title, date)| view! {
+                <PublishCard id title date on_close=Callback::new(move |done: bool| { publishing.set(None); if done { tick.update(|t| *t += 1); } })/>
+            })}
             <Transition fallback=|| view! { <p class="bf-k">"Loading…"</p> }>
                 {move || data.get().map(|r| match r {
                     Err(e) => view! { <p class="error">{plain_error(&e)}</p> }.into_any(),
@@ -498,7 +669,6 @@ pub(super) fn ArticlesPage() -> impl IntoView {
                                             {move || visible().into_iter().map(|a| {
                                                 let (id1, id2, id3, id4) = (a.id.clone(), a.id.clone(), a.id.clone(), a.id.clone());
                                                 let is_pub = a.status == "published";
-                                                let open_pub = { let id = a.id.clone(); move || publishing.get().as_deref() == Some(id.as_str()) };
                                                 view! {
                                                     <tr data-st=a.status.clone()>
                                                         <td class="ar-ti">
@@ -547,38 +717,11 @@ pub(super) fn ArticlesPage() -> impl IntoView {
                                                                 view! { <button type="button" class="bf-btn ar-share" on:click=move |_| sharing.set(Some(sh.clone()))>"Share"</button> }
                                                             })}
                                                             {(can && !is_pub).then(|| {
-                                                                let id5 = id4.clone();
-                                                                view! { <button type="button" class="bf-btn" on:click=move |_| publishing.set(Some(id5.clone()))>"Mark as published"</button> }
+                                                                let pb = (id4.clone(), a.title.clone(), a.publish_at.clone());
+                                                                view! { <button type="button" class="bf-btn" on:click=move |_| publishing.set(Some(pb.clone()))>"Publish…"</button> }
                                                             })}
                                                         </td>
                                                     </tr>
-                                                    {move || open_pub().then(|| {
-                                                        let url = RwSignal::new(String::new());
-                                                        let busy = RwSignal::new(false);
-                                                        let id6 = id4.clone();
-                                                        view! {
-                                                            <tr class="ar-pub"><td colspan="6">
-                                                                <div class="ar-pub__f">
-                                                                    <span>"Live at"</span>
-                                                                    <input type="url" class="pt-filter" placeholder="https://yoursite.pl/article" prop:value=move || url.get() on:input=move |e| url.set(event_target_value(&e))/>
-                                                                    <button type="button" class="bf-btn bf-btn--primary" disabled=move || busy.get() || url.get().trim().is_empty()
-                                                                        on:click=move |_| {
-                                                                            busy.set(true);
-                                                                            let (id, u) = (id6.clone(), url.get_untracked());
-                                                                            leptos::task::spawn_local(async move {
-                                                                                match mark_published(id, u).await {
-                                                                                    Ok(()) => { publishing.set(None); err.set(None); tick.update(|t| *t += 1); }
-                                                                                    Err(e) => err.set(Some(plain_error(&e))),
-                                                                                }
-                                                                                busy.set(false);
-                                                                            });
-                                                                        }>{move || if busy.get() { "Saving…" } else { "Mark as published" }}</button>
-                                                                    <button type="button" class="bf-btn" on:click=move |_| publishing.set(None)>"Cancel"</button>
-                                                                    <span class="bf-k">"The address goes to Pages: its Google position and AI citations are checked every week."</span>
-                                                                </div>
-                                                            </td></tr>
-                                                        }
-                                                    })}
                                                 }
                                             }).collect_view()}
                                         </tbody>

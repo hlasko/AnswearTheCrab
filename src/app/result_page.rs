@@ -315,7 +315,7 @@ pub(super) fn ResultView(result: SearchResult) -> impl IntoView {
             }
             </div>
             {(total > 0).then(|| view! {
-                <div class="rv-pick" hidden=move || !matches!(pane.try_get().unwrap_or_default(), 1 | 2 | 3)><BriefBar id=s.id.clone() market=market.clone()/>
+                <div class="rv-pick" hidden=move || !matches!(pane.try_get().unwrap_or_default(), 1 | 2 | 3 | 4)><BriefBar id=s.id.clone() market=market.clone()/>
                     <span class="bf-k">"Tick phrases in the table" {wheels.then_some(" or the wheels")} " to brief them."</span></div>
             })}
 
