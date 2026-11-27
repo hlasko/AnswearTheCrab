@@ -18,7 +18,7 @@ pub fn CleanLanding(enter: &'static str) -> impl IntoView {
 
     view! {
         // Plain links in the body: they load with the landing and leave with it
-        <link rel="stylesheet" href="/landing.css"/>
+        <link rel="stylesheet" href="/landing.css?v=dark2"/>
         <link rel="preconnect" href="https://fonts.googleapis.com"/>
         <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin=""/>
         <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"/>
@@ -133,7 +133,7 @@ pub fn AsciiBackdrop() -> impl IntoView {
         super::fx::keep(g);
     });
     view! {
-        <link rel="stylesheet" href="/landing.css"/>
+        <link rel="stylesheet" href="/landing.css?v=dark2"/>
         <div class="lc lc-backdrop" aria-hidden="true"><canvas data-field="backdrop"></canvas></div>
     }
 }
