@@ -34,6 +34,7 @@ pub fn CleanLanding(enter: &'static str) -> impl IntoView {
                         <a href="#cennik">"Cennik"</a>
                     </nav>
                     <div class="lc-navr">
+                        <crate::app::ThemeToggle/>
                         <a class="lc-login" href=enter>"Zaloguj"</a>
                         <a class="lc-btn lc-btn--p" href=enter>"Zacznij za darmo"</a>
                     </div>
@@ -202,9 +203,41 @@ mod engine {
         kind: Kind,
     }
 
-    const GREY: [&str; 4] = ["#dcdcd9", "#c8c8c5", "#b2b2ae", "#9a9a9f"];
     const CORAL: &str = "#ff5a3c";
-    const INK: &str = "#1d1d1f";
+
+    // Canvas colours follow the page theme (`data-theme` on <html>), read
+    // each frame so the switch takes effect without a reload.
+    thread_local! {
+        static DARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    fn dark() -> bool {
+        DARK.with(|d| d.get())
+    }
+    fn read_theme() {
+        let on = fx::win()
+            .and_then(|w| w.document())
+            .and_then(|d| d.document_element())
+            .is_some_and(|e| e.get_attribute("data-theme").as_deref() == Some("dark"));
+        DARK.with(|d| d.set(on));
+    }
+    #[allow(non_snake_case)]
+    fn GREY() -> [&'static str; 4] {
+        if dark() { ["#3a3a3d", "#4a4a4e", "#5e5e62", "#76767b"] } else { ["#dcdcd9", "#c8c8c5", "#b2b2ae", "#9a9a9f"] }
+    }
+    #[allow(non_snake_case)]
+    fn INK() -> &'static str {
+        if dark() { "#ededee" } else { "#1d1d1f" }
+    }
+    /// Light grey, mid grey, label grey, quiet bar grey.
+    fn tone(k: usize) -> &'static str {
+        let (l, d) = match k {
+            0 => ("#9a9a9f", "#76767b"),
+            1 => ("#b2b2ae", "#5e5e62"),
+            2 => ("#d6d6d3", "#3a3a3d"),
+            _ => ("#6b6b70", "#a1a1a6"),
+        };
+        if dark() { d } else { l }
+    }
 
     fn size(c: &mut Cv) {
         let r = c.el.get_bounding_client_rect();
@@ -251,7 +284,7 @@ mod engine {
                 let (ch, col) = if a > 0.62 && n < 0.025 + 0.02 * (t + i as f64 * 0.1).sin() {
                     ('?', CORAL)
                 } else {
-                    (ramp[k], GREY[((a * 4.0) as usize).min(3)])
+                    (ramp[k], GREY()[((a * 4.0) as usize).min(3)])
                 };
                 x.set_fill_style_str(col);
                 text(x, ch.encode_utf8(&mut buf), i as f64 * cw, j as f64 * cs);
@@ -266,12 +299,12 @@ mod engine {
         let rh = (h - 20.0) / 10.0;
         for r in 0..10 {
             let y = 10.0 + rh * r as f64 + rh / 2.0;
-            x.set_fill_style_str("#9a9a9f");
+            x.set_fill_style_str(tone(0));
             text(x, &format!("{:>2}", r + 1), 12.0, y);
             let full = (t * 0.5 - r as f64 * 0.12).clamp(0.0, 1.0);
             let share = 0.35 + 0.6 * ((r * 37 % 10) as f64 / 10.0);
             let len = ((w - 90.0) / 7.0 * share * full).max(0.0) as usize;
-            x.set_fill_style_str(if r == 0 { CORAL } else if r < 3 { "#b2b2ae" } else { "#d6d6d3" });
+            x.set_fill_style_str(if r == 0 { CORAL } else if r < 3 { tone(1) } else { tone(2) });
             text(x, &(if r == 0 { "▇" } else { "▆" }).repeat(len), 36.0, y);
             if r == 0 && full > 0.9 {
                 x.set_fill_style_str(CORAL);
@@ -294,11 +327,11 @@ mod engine {
             let a = k as f64 * 2.4;
             let rad = 16.0 + (k % 9) as f64 * 4.0;
             let (tx, ty) = (ccx + a.cos() * rad, ccy + a.sin() * rad * 0.7);
-            x.set_fill_style_str(if k % 3 == 1 && p > 0.6 { CORAL } else { "#b2b2ae" });
+            x.set_fill_style_str(if k % 3 == 1 && p > 0.6 { CORAL } else { tone(1) });
             text(x, if p > 0.6 { "?" } else { "·" }, sx + (tx - sx) * p, sy + (ty - sy) * p);
         }
         if p > 0.8 {
-            x.set_fill_style_str("#6b6b70");
+            x.set_fill_style_str(tone(3));
             for (ccx, ccy, name) in centers {
                 text(x, name, ccx - name.chars().count() as f64 * 3.3, ccy + 40.0);
             }
@@ -331,9 +364,9 @@ mod engine {
                 let col = if coral > 0.45 && a > 0.55 {
                     CORAL
                 } else if ink > 0.5 && a > 0.6 {
-                    INK
+                    INK()
                 } else {
-                    GREY[((a * 3.2) as usize).min(3)]
+                    GREY()[((a * 3.2) as usize).min(3)]
                 };
                 x.set_fill_style_str(col);
                 text(x, ch.encode_utf8(&mut buf), i as f64 * cw, j as f64 * cs);
@@ -380,7 +413,7 @@ mod engine {
                 let (ch, col) = if a > 0.55 && n < 0.02 + 0.015 * (t * 1.3 + i as f64 * 0.2).sin() {
                     ('?', CORAL)
                 } else {
-                    (ramp[k], GREY[((a * 4.0) as usize).min(3)])
+                    (ramp[k], GREY()[((a * 4.0) as usize).min(3)])
                 };
                 x.set_fill_style_str(col);
                 text(x, ch.encode_utf8(&mut buf), i as f64 * cw, j as f64 * cs);
@@ -397,7 +430,7 @@ mod engine {
         x.set_font("12px 'JetBrains Mono', ui-monospace, monospace");
         x.set_text_baseline("top");
         let ramp: Vec<char> = " .·:-=+/\\|".chars().collect();
-        let light = ["#e6e6e3", "#dddddb", "#d3d3d0", "#c6c6c3"];
+        let light = if dark() { ["#262628", "#2c2c2f", "#333336", "#3b3b3e"] } else { ["#e6e6e3", "#dddddb", "#d3d3d0", "#c6c6c3"] };
         let cols = (w / cw).ceil() as i32;
         let rows = (h / cs).ceil() as i32;
         let mut buf = [0u8; 4];
@@ -416,7 +449,7 @@ mod engine {
                 let k = ((a * ramp.len() as f64) as usize).min(ramp.len() - 1);
                 let n = fract(((i as f64) * 12.9898 + (j as f64) * 78.233 + 7.7).sin() * 43758.5453);
                 let (ch, col) = if a > 0.5 && n < 0.012 + 0.01 * (t + i as f64 * 0.1).sin() {
-                    ('?', "#ffb3a3")
+                    ('?', if dark() { "#7a3527" } else { "#ffb3a3" })
                 } else {
                     (ramp[k], light[((a * 4.0) as usize).min(3)])
                 };
@@ -437,6 +470,7 @@ mod engine {
             return;
         }
         c.ctx.clear_rect(0.0, 0.0, c.w, c.h);
+        read_theme();
         let t = now / 1000.0;
         // how far a tile has come into view: 0 at the bottom edge, 1 well inside
         let q = ((ih - r.top()) / (ih * 0.7)).clamp(0.0, 1.0);
