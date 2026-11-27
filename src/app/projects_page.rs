@@ -16,6 +16,7 @@ pub(super) fn ProjectsPage() -> impl IntoView {
                 <a class="pj-brand" href="/">"monoask"<i class="wm-dot">"."</i></a>
                 <nav class="pj-nav">
                     <a href="/">"Home page"</a>
+                    <ThemeToggle/>
                     <SignOutLink/>
                 </nav>
             </header>

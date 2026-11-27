@@ -2999,6 +2999,9 @@ pub fn shell(options: LeptosOptions) -> impl IntoView {
             <head>
                 <meta charset="utf-8"/>
                 <meta name="viewport" content="width=device-width, initial-scale=1"/>
+                // Set the theme before anything paints, so a dark page never
+                // flashes white. The choice lives in localStorage.
+                <script>"try{var q=new URLSearchParams(location.search).get('theme');if(q==='dark'||q==='light')localStorage.setItem('atp.theme',q);if(localStorage.getItem('atp.theme')==='dark')document.documentElement.setAttribute('data-theme','dark')}catch(e){}"</script>
                 <AutoReload options=options.clone() />
                 <HydrationScripts options/>
                 <MetaTags/>
@@ -3356,6 +3359,7 @@ fn AppSidebar() -> impl IntoView {
                         </svg>
                         <span>"Home page"</span>
                     </a>
+                    <ThemeToggle/>
                     <SignOutLink/>
                 </nav>
             </div>
@@ -3877,10 +3881,10 @@ fn Sparkline(values: Vec<i64>) -> impl IntoView {
     // One neutral ink: the figure beside the line says which way it went,
     // so a column of red and green lines is noise, not information.
     let _ = (recent, before);
-    let stroke = "#b4b4b8";
+    let stroke = "stroke:var(--ink-3)";
     view! {
         <svg class="spark" viewBox=format!("0 0 {w} {h}") width=w height=h aria-hidden="true">
-            <polyline points=points fill="none" stroke=stroke stroke-width="1.5"
+            <polyline points=points fill="none" style=stroke stroke-width="1.5"
                       stroke-linejoin="round" stroke-linecap="round"/>
         </svg>
     }
@@ -4706,6 +4710,25 @@ fn SignInPage() -> impl IntoView {
                 })}
             </Suspense>
         </section>
+    }
+}
+
+/// Light/dark switch. Flips `data-theme` on <html> and remembers it; the
+/// icons swap through CSS, so the button needs no state of its own.
+#[component]
+pub(crate) fn ThemeToggle() -> impl IntoView {
+    view! {
+        <button type="button" class="theme-toggle" aria-label="Switch light or dark theme"
+            onclick="var d=document.documentElement,k=d.getAttribute('data-theme')==='dark'?'light':'dark';if(k==='dark')d.setAttribute('data-theme','dark');else d.removeAttribute('data-theme');try{localStorage.setItem('atp.theme',k)}catch(e){}">
+            <svg class="when-light" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>
+            </svg>
+            <svg class="when-dark" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>
+            </svg>
+            <span class="when-light">"Dark mode"</span>
+            <span class="when-dark">"Light mode"</span>
+        </button>
     }
 }
 
@@ -6621,7 +6644,7 @@ fn ChangeList(title: &'static str, items: Vec<Suggestion>, kind: &'static str) -
 
 /// Colours for the kinds of question, biggest first: the accent, its lighter
 /// steps, then ink fading to grey
-const DONUT: [&str; 10] = ["#ff5a3c", "#ff8a6e", "#ffb7a5", "#1d1d1f", "#4a4a4f", "#6f6f74", "#929297", "#b3b3b7", "#cfcfd2", "#e3e3e5"];
+const DONUT: [&str; 10] = ["#ff5a3c", "#ff8a6e", "#ffb7a5", "var(--d4)", "var(--d5)", "var(--d6)", "var(--d7)", "var(--d8)", "var(--d9)", "var(--d10)"];
 
 /// One kind of question per segment of a ring, its length the share of the
 /// questions. The middle names the kind under the pointer (or the biggest);
@@ -6667,7 +6690,7 @@ fn QuestionDonut(groups: Vec<ModifierGroup>, pick: RwSignal<Option<String>>) -> 
         <div class="qd">
             <svg class="qd-ring" viewBox="0 0 260 260" role="img" aria-label="Questions by kind">
                 {arcs.into_iter().map(|(i, d)| view! {
-                    <path d=d class="qd-seg" stroke=color(i) data-dim=move || (focus.get().is_some_and(|f| f != i)).then_some("")
+                    <path d=d class="qd-seg" style=format!("stroke:{}", color(i)) data-dim=move || (focus.get().is_some_and(|f| f != i)).then_some("")
                         on:mouseenter=move |_| focus.set(Some(i)) on:mouseleave=move |_| focus.set(None) on:click=move |_| toggle(i)>
                         <title>{info.with_value(|v| format!("{} · {}", v[i].0, v[i].1))}</title>
                     </path>
@@ -7278,7 +7301,7 @@ fn VideoBoard(videos: Vec<crate::domain::YoutubeVideo>) -> impl IntoView {
                     </div>
                     <svg viewBox=format!("0 0 {w} {h}") aria-hidden="true">
                         {ticks.iter().map(|t| view! {
-                            <line x1=l x2=w - 10.0 y1=y(*t) y2=y(*t) stroke="#eeeeec"/>
+                            <line x1=l x2=w - 10.0 y1=y(*t) y2=y(*t) style="stroke:var(--line)"/>
                             <text x=l - 6.0 y=y(*t) + 4.0 text-anchor="end">{format_volume(*t)}</text>
                         }).collect_view()}
                         {[(0, "today"), (90, "3 mo"), (180, "6 mo"), (270, "9 mo"), (365, "1 year")].into_iter().map(|(d, t)| view! {
@@ -7680,16 +7703,16 @@ fn Wheel(groups: Vec<ModifierGroup>) -> impl IntoView {
                         <text x=cx y=info_top + 12.0 * i as f64 text-anchor="middle"
                               dominant-baseline="middle" font-size="10" font-weight="600"
                               font-family="ui-sans-serif, -apple-system, Segoe UI, Inter, system-ui, sans-serif"
-                              fill="#1f1b18">{l.clone()}</text>
+                              style="fill:var(--ink)">{l.clone()}</text>
                     }).collect_view()}
                     <text x=cx y=info_top + 12.0 * n_lines + 8.0 text-anchor="middle"
                           dominant-baseline="middle" font-size="14" font-weight="700"
                           font-family="ui-sans-serif, -apple-system, Segoe UI, Inter, system-ui, sans-serif"
-                          fill="#ff5a3c">{vol_line}</text>
+                          style="fill:var(--accent)">{vol_line}</text>
                     <text x=cx y=info_top + 12.0 * n_lines + 26.0 text-anchor="middle"
                           dominant-baseline="middle" font-size="10"
                           font-family="ui-sans-serif, -apple-system, Segoe UI, Inter, system-ui, sans-serif"
-                          fill="#8a8078">{sub_line}</text>
+                          style="fill:var(--ink-2)">{sub_line}</text>
                 </g>
             };
 
@@ -7708,7 +7731,7 @@ fn Wheel(groups: Vec<ModifierGroup>) -> impl IntoView {
                     {leptos::svg::title().child(title)}
                     {info}
                     <line x1=cx + r_hub * cos y1=cy + r_hub * sin x2=dx y2=dy
-                          stroke="#e7e2de" stroke-width="1"/>
+                          style="stroke:var(--line)" stroke-width="1"/>
                     // A wide invisible line under the visible one, so the mouse
                     // has something to hit: a 1px stroke is nearly unhittable.
                     <line x1=cx + r_hub * cos y1=cy + r_hub * sin x2=dx y2=dy
@@ -7719,7 +7742,7 @@ fn Wheel(groups: Vec<ModifierGroup>) -> impl IntoView {
                           transform=format!("rotate({rot} {lx} {ly})")
                           font-size="11" dominant-baseline="middle"
                           font-family="ui-sans-serif, -apple-system, Segoe UI, Inter, system-ui, sans-serif"
-                          fill="#3d3733">{text}</text>
+                          style="fill:var(--ink-soft)">{text}</text>
             }));
             index += 1;
         }
@@ -7810,20 +7833,20 @@ fn Wheel(groups: Vec<ModifierGroup>) -> impl IntoView {
                 }
                 "#)}
             <circle cx=cx cy=cy r=r_hub - 8.0 class="hub"
-                    fill="#ffffff" stroke="#e6e6e5" stroke-width="1.5"/>
+                    style="fill:var(--card);stroke:var(--line)" stroke-width="1.5"/>
             <text x=cx y=cy - 6.0 text-anchor="middle" dominant-baseline="middle"
                   font-size="17" font-weight="600" class="hub-text"
                   font-family="ui-sans-serif, -apple-system, Segoe UI, Inter, system-ui, sans-serif"
-                  fill="#1f1b18">{format!("{total}")}</text>
+                  style="fill:var(--ink)">{format!("{total}")}</text>
             <text x=cx y=cy + 14.0 text-anchor="middle" dominant-baseline="middle"
                   font-size="10" class="hub-text"
                   font-family="ui-sans-serif, -apple-system, Segoe UI, Inter, system-ui, sans-serif"
-                  fill="#8a8078">"phrases"</text>
+                  style="fill:var(--ink-2)">"phrases"</text>
             {median_volume.map(|v| view! {
                 <text x=cx y=cy + 34.0 text-anchor="middle" dominant-baseline="middle"
                       font-size="10" class="hub-text"
                       font-family="ui-sans-serif, -apple-system, Segoe UI, Inter, system-ui, sans-serif"
-                      fill="#8a8078">
+                      style="fill:var(--ink-2)">
                     {match median_cpc {
                         Some(c) => format!("median {}/mo - ${c:.2} CPC", format_volume(v)),
                         None => format!("median {}/mo", format_volume(v)),
@@ -7837,15 +7860,15 @@ fn Wheel(groups: Vec<ModifierGroup>) -> impl IntoView {
                     <circle cx="26" cy="20" r="5" fill="hsl(12 90% 52%)"/>
                     <text x="38" y="20" dominant-baseline="middle" font-size="11"
                           font-family="ui-sans-serif, -apple-system, Segoe UI, Inter, system-ui, sans-serif"
-                          fill="#3d3733">"Most searched"</text>
+                          style="fill:var(--ink-soft)">"Most searched"</text>
                     <circle cx="26" cy="42" r="5" fill="hsl(12 90% 70%)"/>
                     <text x="38" y="42" dominant-baseline="middle" font-size="11"
                           font-family="ui-sans-serif, -apple-system, Segoe UI, Inter, system-ui, sans-serif"
-                          fill="#3d3733">"Average"</text>
+                          style="fill:var(--ink-soft)">"Average"</text>
                     <circle cx="26" cy="64" r="5" fill="hsl(12 90% 86%)"/>
                     <text x="38" y="64" dominant-baseline="middle" font-size="11"
                           font-family="ui-sans-serif, -apple-system, Segoe UI, Inter, system-ui, sans-serif"
-                          fill="#3d3733">"Least searched"</text>
+                          style="fill:var(--ink-soft)">"Least searched"</text>
                 </g>
             })}
             // Painting order matters: tinted wedges underneath everything, then
@@ -7935,13 +7958,13 @@ fn sector_arc(
     let _ = hue;
     let wedge_view = view! {
         <path d=wedge class="wedge" data-group=format!("g{index}")
-              fill="#1d1d1f" stroke="none"/>
+              style="fill:var(--ink)" stroke="none"/>
     };
 
     let arc_view = view! {
         <g class="sector" data-group=format!("g{index}")>
             {leptos::svg::title().child(format!("{}: {count} phrases", label.to_uppercase()))}
-            <path d=d.clone() fill="none" stroke="#d6d6d5" stroke-width="3"
+            <path d=d.clone() fill="none" style="stroke:var(--line-strong)" stroke-width="3"
                   stroke-linecap="round" class="arc"/>
             // Fat transparent copy: the visible arc is 5px and hard to hit.
             <path d=d fill="none" stroke="transparent" stroke-width="18"
@@ -7949,9 +7972,9 @@ fn sector_arc(
             <text x=lx y=ly text-anchor=anchor dominant-baseline="middle"
                   font-size="13" font-weight="600"
                   font-family="ui-sans-serif, -apple-system, Segoe UI, Inter, system-ui, sans-serif"
-                  fill="#1d1d1f" class="arc-label">
+                  style="fill:var(--ink)" class="arc-label">
                 {capitalise(&label)}
-                <tspan font-weight="400" fill="#9a9a9f">{format!(" {count}")}</tspan>
+                <tspan font-weight="400" style="fill:var(--ink-3)">{format!(" {count}")}</tspan>
             </text>
         </g>
     };
