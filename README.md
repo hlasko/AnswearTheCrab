@@ -1,4 +1,4 @@
-# answer the crab
+# monoask
 
 An AnswerThePublic clone in Rust: **Axum + Leptos (SSR/hydrate) + Apalis + Postgres**.
 

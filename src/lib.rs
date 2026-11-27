@@ -5,6 +5,8 @@ pub mod app;
 pub mod domain;
 pub mod landing;
 pub mod markdown;
+#[cfg(feature = "ssr")]
+pub mod connectors;
 pub mod prompt_discovery;
 pub mod radar;
 

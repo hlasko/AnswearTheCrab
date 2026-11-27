@@ -615,6 +615,56 @@ impl DataForSeo {
         Ok(None)
     }
 
+    /// The domains of Google's first organic results for a phrase, in order,
+    /// and where `site` ranks among the top 10 if at all. $0.002 a phrase.
+    pub async fn organic_top(
+        &self,
+        keyword: &str,
+        site: &str,
+        language: &str,
+        country: &str,
+    ) -> anyhow::Result<(Vec<String>, Option<i32>)> {
+        let body = json!([{
+            "keyword": keyword,
+            "location_code": location_code(country),
+            "language_code": language,
+            "device": "desktop",
+            "depth": 10,
+        }]);
+        let value = self
+            .post("/v3/serp/google/organic/live/advanced", body)
+            .await?;
+        if let Some(msg) = value
+            .pointer("/tasks/0/status_message")
+            .and_then(Value::as_str)
+            .filter(|m| !m.starts_with("Ok"))
+        {
+            anyhow::bail!("serp: {}", msg.trim_end_matches('.'));
+        }
+        let site = crate::aeo::normalise_domain(site);
+        let mut domains: Vec<String> = Vec::new();
+        let mut mine = None;
+        for item in value
+            .pointer("/tasks/0/result/0/items")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if item.get("type").and_then(Value::as_str) != Some("organic") {
+                continue;
+            }
+            let Some(d) = item.get("domain").and_then(Value::as_str) else {
+                continue;
+            };
+            let d = crate::aeo::normalise_domain(d);
+            if !site.is_empty() && mine.is_none() && d == site {
+                mine = Some(domains.len() as i32 + 1);
+            }
+            domains.push(d);
+        }
+        Ok((domains, mine))
+    }
+
     /// Puts a question to Perplexity and returns (answer, cited urls).
     ///
     /// DataForSEO's LLM Responses endpoint with `web_search`, which is what

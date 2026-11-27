@@ -1,4 +1,4 @@
-# Answer the Crab vs AnswerThePublic
+# monoask vs AnswerThePublic
 
 Snapshot taken 2026-09-05. Competitor facts come from answerthepublic.com and its
 pricing page; our facts come from the code and from live runs against the

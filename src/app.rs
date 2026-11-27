@@ -2,7 +2,7 @@
 use crate::domain::AiAnswer;
 use crate::domain::{
     group, Brief, Category, Draft, ModifierGroup, SearchDiff, SearchResult, SearchSummary, Source,
-    Suggestion, MARKETS,
+    Suggestion,
 };
 use crate::domain::{
     AiAnswerRun, CitationRecord, DraftCheck, GapRun, PageCheck, SourceOverlap, TrackedPage,
@@ -24,6 +24,27 @@ use research_page::ResearchPage;
 mod result_page;
 use result_page::ResultView;
 mod crumbs;
+mod gap_page;
+mod briefs_page;
+mod youtube_page;
+use youtube_page::YoutubePage;
+mod pages_page;
+mod articles_page;
+mod people_page;
+mod calendar_page;
+mod connectors_page;
+mod editor;
+use pages_page::PagesPage;
+use articles_page::ArticlesPage;
+use people_page::PeoplePage;
+use calendar_page::CalendarPage;
+use connectors_page::ConnectorsPage;
+mod settings_page;
+use settings_page::SettingsPage;
+mod projects_page;
+use projects_page::ProjectsPage;
+use briefs_page::BriefsPage;
+use gap_page::GapPage;
 use crumbs::{name_page, Breadcrumbs, PageName};
 
 #[cfg(any(feature = "ssr", test))]
@@ -310,15 +331,20 @@ pub mod ssr {
             .ok_or_else(|| ServerFnError::new("not signed in"))
     }
 
-    /// The caller's project, for scoping queries.
+    /// The caller's project, for scoping queries. A guest has no project-wide
+    /// view: everything that asks for the project is closed to them.
     pub fn project() -> Result<uuid::Uuid, ServerFnError> {
-        Ok(ctx()?.project_id)
+        let c = ctx()?;
+        if c.is_guest() {
+            return Err(ServerFnError::new("you can open only the articles shared with you"));
+        }
+        Ok(c.project_id)
     }
 
     /// Fails unless the caller may change things in their project.
     pub fn writer() -> Result<uuid::Uuid, ServerFnError> {
         let c = ctx()?;
-        if !c.can_write() {
+        if c.is_guest() || !c.can_write() {
             return Err(ServerFnError::new("read-only access to this project"));
         }
         Ok(c.project_id)
@@ -361,6 +387,59 @@ pub mod ssr {
         )
         .await
     }
+    /// The access an article shared by email gives the caller on a brief:
+    /// "edit", "comment", "view", or None.
+    pub async fn shared_access(pool: &PgPool, brief: uuid::Uuid) -> Result<Option<String>, ServerFnError> {
+        let c = ctx()?;
+        let Some(user) = c.user_id else { return Ok(None) };
+        sqlx::query_scalar(
+            "select s.access from article_shares s
+               join articles a on a.id = s.article_id
+               join users u on lower(u.email) = lower(s.email)
+              where a.brief_id = $1 and a.project_id = $2 and u.id = $3
+              order by case s.access when 'edit' then 0 when 'comment' then 1 else 2 end
+              limit 1",
+        )
+        .bind(brief)
+        .bind(c.project_id)
+        .bind(user)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))
+    }
+
+    /// A brief the caller may read (`edit` false) or change (`edit` true):
+    /// through their project role, or through an article shared with them.
+    pub async fn brief_access(pool: &PgPool, id: uuid::Uuid, edit: bool) -> Result<(), ServerFnError> {
+        let c = ctx()?;
+        if !c.is_guest() {
+            own_brief(pool, id).await?;
+            if edit {
+                writer()?;
+            }
+            return Ok(());
+        }
+        match shared_access(pool, id).await?.as_deref() {
+            Some("edit") => Ok(()),
+            Some(_) if !edit => Ok(()),
+            Some(_) => Err(ServerFnError::new("this article is shared with you to read, not to edit")),
+            None => Err(ServerFnError::new("not found")),
+        }
+    }
+
+    /// The same for a draft, through its brief.
+    pub async fn draft_access(pool: &PgPool, id: uuid::Uuid, edit: bool) -> Result<(), ServerFnError> {
+        let brief: Option<uuid::Uuid> = sqlx::query_scalar("select brief_id from drafts where id = $1")
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| ServerFnError::new(e.to_string()))?;
+        match brief {
+            Some(b) => brief_access(pool, b, edit).await,
+            None => Err(ServerFnError::new("not found")),
+        }
+    }
+
     pub async fn own_page(pool: &PgPool, id: uuid::Uuid) -> Result<(), ServerFnError> {
         own(pool, "select exists(select 1 from tracked_pages where id = $1 and project_id = $2)", id).await
     }
@@ -590,12 +669,30 @@ pub async fn get_search(id: String) -> Result<SearchResult, ServerFnError> {
 #[server(CreateBriefs, "/api")]
 pub async fn create_briefs(
     topics: String,
-    market: String,
-    search_id: String,
+    market: Option<String>,
+    search_id: Option<String>,
     stay: Option<String>,
 ) -> Result<String, ServerFnError> {
     use apalis::prelude::Storage;
 
+    // A form that leaves the market out takes the research's own market, and
+    // Poland when there is no research to ask
+    let search_id = search_id.unwrap_or_default();
+    let market = match market.filter(|m| !m.trim().is_empty()) {
+        Some(m) => m,
+        None => {
+            let st = ssr::state()?;
+            let found: Option<(String, String)> = match uuid::Uuid::parse_str(&search_id) {
+                Ok(sid) => sqlx::query_as("select language, country from searches where id = $1")
+                    .bind(sid)
+                    .fetch_optional(&st.pool)
+                    .await
+                    .map_err(|e| ServerFnError::new(e.to_string()))?,
+                Err(_) => None,
+            };
+            found.map_or_else(|| "pl-pl".to_string(), |(l, c)| format!("{l}-{c}"))
+        }
+    };
     let market = crate::domain::market(&market)
         .ok_or_else(|| ServerFnError::new(format!("unsupported market: {market}")))?;
 
@@ -843,8 +940,7 @@ pub async fn revise_draft(draft_id: String, instruction: String) -> Result<Strin
         ));
     }
     let mut st = ssr::state()?;
-    ssr::writer()?;
-    ssr::own_draft(&st.pool, parent).await?;
+        ssr::draft_access(&st.pool, parent, true).await?;
     if !st.writing_enabled {
         return Err(ServerFnError::new(
             "drafting is disabled: set OPENROUTER_API_KEY and restart",
@@ -906,8 +1002,7 @@ pub async fn save_draft(draft_id: String, content: String) -> Result<String, Ser
         return Err(ServerFnError::new("the draft is empty"));
     }
     let st = ssr::state()?;
-    ssr::writer()?;
-    ssr::own_draft(&st.pool, parent).await?;
+    ssr::draft_access(&st.pool, parent, true).await?;
 
     let head: Option<(uuid::Uuid, String, Option<String>)> =
         sqlx::query_as("select brief_id, kind, content from drafts where id = $1")
@@ -943,11 +1038,19 @@ pub async fn save_draft(draft_id: String, content: String) -> Result<String, Ser
 pub async fn list_drafts(brief_id: String) -> Result<Vec<Draft>, ServerFnError> {
     let uid = uuid::Uuid::parse_str(&brief_id).map_err(|_| ServerFnError::new("bad id"))?;
     let st = ssr::state()?;
-    ssr::own_brief(&st.pool, uid).await?;
+    ssr::brief_access(&st.pool, uid, false).await?;
 
     let rows: Vec<ssr::DraftRow> = sqlx::query_as(
         "select id, status, error, model, content, created_at, kind, instruction
            from drafts where brief_id = $1 order by created_at desc",
+    )
+    .bind(uid)
+    .fetch_all(&st.pool)
+    .await
+    .map_err(|e| ServerFnError::new(e.to_string()))?;
+    let started: Vec<(uuid::Uuid, Option<i64>)> = sqlx::query_as(
+        "select id, extract(epoch from now() - started_at)::bigint from drafts
+          where brief_id = $1 and status = 'running'",
     )
     .bind(uid)
     .fetch_all(&st.pool)
@@ -966,6 +1069,7 @@ pub async fn list_drafts(brief_id: String) -> Result<Vec<Draft>, ServerFnError> 
             created_at: r.5.to_rfc3339(),
             kind: r.6,
             instruction: r.7,
+            elapsed: started.iter().find(|x| x.0 == r.0).and_then(|x| x.1),
         })
         .collect())
 }
@@ -1001,7 +1105,7 @@ pub async fn list_briefs() -> Result<Vec<Brief>, ServerFnError> {
 pub async fn get_brief(id: String) -> Result<Brief, ServerFnError> {
     let uid = uuid::Uuid::parse_str(&id).map_err(|_| ServerFnError::new("bad id"))?;
     let st = ssr::state()?;
-    ssr::own_brief(&st.pool, uid).await?;
+    ssr::brief_access(&st.pool, uid, false).await?;
 
     let row: Option<ssr::BriefRow> = sqlx::query_as(
         "select id, topic, language, country, status, error, ai_overview,
@@ -1025,6 +1129,73 @@ pub async fn get_brief(id: String) -> Result<Brief, ServerFnError> {
     .map_err(|e| ServerFnError::new(e.to_string()))?;
 
     Ok(ssr::brief(row, comps))
+}
+
+/// What the project already has on a topic, for the Topics table.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct Covered {
+    /// Lowercased topic it was made for
+    pub topic: String,
+    /// "page", "draft" or "brief"
+    pub kind: String,
+    /// The page's URL, or the brief's id
+    pub at: String,
+}
+
+/// Briefs, finished drafts and tracked pages of the search's project.
+#[server(TopicCoverage, "/api")]
+pub async fn topic_coverage(id: String) -> Result<Vec<Covered>, ServerFnError> {
+    let uid = uuid::Uuid::parse_str(&id).map_err(|_| ServerFnError::new("bad id"))?;
+    let st = ssr::state()?;
+    ssr::own_search(&st.pool, uid).await?;
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "with p as (select project_id from searches where id = $1)
+         select lower(trim(t.topic)), 'page', t.url from tracked_pages t, p where t.project_id = p.project_id
+         union all
+         select lower(trim(b.topic)),
+                case when exists(select 1 from drafts d where d.brief_id = b.id and d.status = 'done') then 'draft' else 'brief' end,
+                b.id::text
+           from briefs b, p where b.project_id = p.project_id",
+    )
+    .bind(uid)
+    .fetch_all(&st.pool)
+    .await
+    .map_err(|e| ServerFnError::new(e.to_string()))?;
+    Ok(rows.into_iter().map(|(topic, kind, at)| Covered { topic, kind, at }).collect())
+}
+
+/// Who holds Google's top results for a topic, and where the project's site is.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct TopicTop {
+    pub domains: Vec<String>,
+    pub site: String,
+    pub site_rank: Option<i32>,
+}
+
+/// Google's first ten organic results for a topic phrase. $0.002.
+#[server(TopicTopCheck, "/api")]
+pub async fn topic_top_check(id: String, topic: String) -> Result<TopicTop, ServerFnError> {
+    let uid = uuid::Uuid::parse_str(&id).map_err(|_| ServerFnError::new("bad id"))?;
+    let st = ssr::state()?;
+    ssr::own_search(&st.pool, uid).await?;
+    let (language, country, site): (String, String, Option<String>) = sqlx::query_as(
+        "select s.language, s.country,
+                (select value from project_settings ps where ps.project_id = s.project_id and ps.key = 'domain')
+           from searches s where s.id = $1",
+    )
+    .bind(uid)
+    .fetch_one(&st.pool)
+    .await
+    .map_err(|e| ServerFnError::new(e.to_string()))?;
+    let site = site.unwrap_or_default();
+    let Some(p) = crate::providers::dataforseo_from_env().map_err(|e| ServerFnError::new(e.to_string()))? else {
+        return Err(ServerFnError::new("Google results need DataForSEO credentials in Settings"));
+    };
+    let (domains, site_rank) = p
+        .organic_top(&topic, &site, &language, &country)
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))?;
+    Ok(TopicTop { domains, site, site_rank })
 }
 
 #[server(CompareSearch, "/api")]
@@ -1221,6 +1392,62 @@ pub async fn update_search(id: String) -> Result<String, ServerFnError> {
 /// comparison of one thing with itself is noise. Uses the newest run per
 /// source, so re-running one engine refreshes its column without disturbing
 /// the others.
+/// What each engine added since its previous run of the same keyword.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct EngineChange {
+    pub source: String,
+    /// How long ago the previous run was
+    pub since: String,
+    pub added: Vec<(String, Option<i64>)>,
+    pub removed: usize,
+}
+
+#[server(EnginesChange, "/api")]
+pub async fn engines_change(id: String) -> Result<Vec<EngineChange>, ServerFnError> {
+    let uid = uuid::Uuid::parse_str(&id).map_err(|_| ServerFnError::new("bad id"))?;
+    let st = ssr::state()?;
+    ssr::own_search(&st.pool, uid).await?;
+    let err = |e: sqlx::Error| ServerFnError::new(e.to_string());
+    let (keyword, language, country): (String, String, String) = sqlx::query_as("select keyword, language, country from searches where id = $1")
+        .bind(uid).fetch_one(&st.pool).await.map_err(err)?;
+    // the two newest finished runs per engine
+    let runs: Vec<(String, uuid::Uuid, chrono::DateTime<chrono::Utc>, i64)> = sqlx::query_as(
+        "select source, id, created_at, rn from (
+             select source, id, created_at, row_number() over (partition by source order by created_at desc) rn
+               from searches
+              where lower(keyword) = lower($1) and language = $2 and country = $3 and status = 'done'
+                and project_id = (select project_id from searches where id = $4)) x
+          where rn <= 2",
+    )
+    .bind(&keyword).bind(&language).bind(&country).bind(uid)
+    .fetch_all(&st.pool).await.map_err(err)?;
+    let mut out = Vec::new();
+    let mut sources: Vec<String> = runs.iter().map(|r| r.0.clone()).collect();
+    sources.sort();
+    sources.dedup();
+    for src in sources {
+        let (Some(new), Some(old)) = (runs.iter().find(|r| r.0 == src && r.3 == 1), runs.iter().find(|r| r.0 == src && r.3 == 2)) else { continue };
+        let added: Vec<(String, Option<i64>)> = sqlx::query_as(
+            "select text, search_volume from suggestions where search_id = $1
+               and lower(trim(text)) not in (select lower(trim(text)) from suggestions where search_id = $2)
+             order by search_volume desc nulls last, text",
+        )
+        .bind(new.1).bind(old.1).fetch_all(&st.pool).await.map_err(err)?;
+        let removed: i64 = sqlx::query_scalar(
+            "select count(*) from suggestions where search_id = $2
+               and lower(trim(text)) not in (select lower(trim(text)) from suggestions where search_id = $1)",
+        )
+        .bind(new.1).bind(old.1).fetch_one(&st.pool).await.map_err(err)?;
+        let added: Vec<(String, Option<i64>)> = added.into_iter().filter(|(t, v)| {
+            let mut x = Suggestion::new(t.clone(), "", "");
+            x.search_volume = *v;
+            !crate::domain::is_noise(&keyword, &x)
+        }).collect();
+        out.push(EngineChange { source: src, since: ssr::humanise_age(old.2), added, removed: removed as usize });
+    }
+    Ok(out)
+}
+
 #[server(SourceComparison, "/api")]
 pub async fn source_comparison(id: String) -> Result<Option<SourceOverlap>, ServerFnError> {
     let uid = uuid::Uuid::parse_str(&id).map_err(|_| ServerFnError::new("bad id"))?;
@@ -1318,6 +1545,50 @@ pub async fn source_comparison(id: String) -> Result<Option<SourceOverlap>, Serv
     }))
 }
 
+/// What the web says about one claim of a draft.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct ClaimFix {
+    /// "correct", "wrong" or "unsure"
+    pub verdict: String,
+    /// The claim rewritten with the right figure, when it was wrong
+    pub replacement: Option<String>,
+    pub note: String,
+    pub source: Option<String>,
+}
+
+/// Looks one claim up on the web through Perplexity (~$0.0065) and asks for
+/// a corrected wording when the figure is wrong.
+#[server(SearchClaim, "/api")]
+pub async fn search_claim(draft_id: String, claim: String, sentence: String) -> Result<ClaimFix, ServerFnError> {
+    let uid = uuid::Uuid::parse_str(&draft_id).map_err(|_| ServerFnError::new("bad id"))?;
+    let st = ssr::state()?;
+    ssr::draft_access(&st.pool, uid, true).await?;
+    let Some(p) = crate::providers::dataforseo_from_env().map_err(|e| ServerFnError::new(e.to_string()))? else {
+        return Err(ServerFnError::new("Searching the web needs DataForSEO credentials in Settings"));
+    };
+    let prompt = format!(
+        "Fact-check one claim from an article, using current sources on the web.\n\
+         Sentence: «{sentence}»\nClaim to check: «{claim}»\n\n\
+         Reply in exactly three lines, nothing else:\n\
+         VERDICT: CORRECT or WRONG or UNSURE\n\
+         REPLACEMENT: the claim «{claim}» rewritten with the correct fact, same language and about the same length; or - if it is correct or you are unsure\n\
+         NOTE: one short sentence on what the sources say, in the language of the sentence"
+    );
+    let (answer, urls) = p.ask_perplexity(&prompt).await.map_err(|e| ServerFnError::new(e.to_string()))?;
+    let field = |k: &str| answer.lines().find_map(|l| {
+        let l = l.trim().trim_start_matches(['*', '-', ' ']);
+        l.strip_prefix(k).map(|v| v.trim_start_matches([':', ' ', '*']).trim().trim_matches(['*', '«', '»', '"']).trim().to_string())
+    });
+    let verdict = match field("VERDICT").unwrap_or_default().to_uppercase() {
+        v if v.starts_with("CORRECT") => "correct",
+        v if v.starts_with("WRONG") => "wrong",
+        _ => "unsure",
+    }.to_string();
+    let replacement = field("REPLACEMENT").filter(|r| !r.is_empty() && r != "-" && verdict == "wrong" && r != &claim);
+    let note = field("NOTE").unwrap_or_else(|| answer.chars().take(200).collect());
+    Ok(ClaimFix { verdict, replacement, note, source: urls.into_iter().next() })
+}
+
 /// Checks a finished draft's figures and attributions against the competitor
 /// pages and the AI answer stored for its brief.
 ///
@@ -1330,7 +1601,7 @@ pub async fn check_draft(draft_id: String) -> Result<DraftCheck, ServerFnError> 
 
     let uid = uuid::Uuid::parse_str(&draft_id).map_err(|_| ServerFnError::new("bad id"))?;
     let st = ssr::state()?;
-    ssr::own_draft(&st.pool, uid).await?;
+    ssr::draft_access(&st.pool, uid, false).await?;
 
     let head: Option<(uuid::Uuid, Option<String>)> =
         sqlx::query_as("select brief_id, content from drafts where id = $1")
@@ -1367,18 +1638,8 @@ pub async fn check_draft(draft_id: String) -> Result<DraftCheck, ServerFnError> 
         });
     }
     let n_sources = sources.len();
-    if n_sources == 0 {
-        // Briefs researched before competitor text was stored have nothing
-        // to check against. Say so instead of reporting every claim as
-        // unbacked, which would be the same number with the opposite meaning.
-        return Ok(DraftCheck {
-            total: 0,
-            backed: 0,
-            unbacked: vec![],
-            sources: 0,
-        });
-    }
-
+    // With nothing stored to compare against, every figure is unchecked
+    // rather than unbacked; the page says so and offers the web instead.
     let v = verify(&content, &sources);
     Ok(DraftCheck {
         total: v.total(),
@@ -1835,6 +2096,24 @@ pub async fn run_keyword_gap(competitor: String, market: String) -> Result<GapRu
 /// and the facts it was given are stored, so a reader can check one against
 /// the other. Cached per section, because it costs a call and says the same
 /// thing until the data moves.
+/// Whether a section has anything for the model to read, without calling
+/// it: None when it has, or the reason it has not ("nothing asked yet")
+#[server(SummariseReady, "/api")]
+pub async fn summarise_ready(kind: String, search_id: Option<String>) -> Result<Option<String>, ServerFnError> {
+    let st = ssr::state()?;
+    let project = ssr::project()?;
+    let k = crate::summarise::parse(&kind)
+        .ok_or_else(|| ServerFnError::new(format!("unknown section: {kind}")))?;
+    let uid = match search_id.as_deref().filter(|s| !s.is_empty()) {
+        Some(s) => Some(uuid::Uuid::parse_str(s).map_err(|_| ServerFnError::new("bad id"))?),
+        None => None,
+    };
+    if let Some(id) = uid {
+        ssr::own_search(&st.pool, id).await?;
+    }
+    Ok(crate::summarise::facts(&st.pool, k, uid, project).await.err().map(|e| e.to_string()))
+}
+
 #[server(SummariseSection, "/api")]
 pub async fn summarise_section(
     kind: String,
@@ -1975,6 +2254,7 @@ pub async fn list_tracked_pages() -> Result<Vec<TrackedPage>, ServerFnError> {
                     ranks: serde_json::from_value(c.1).unwrap_or_default(),
                     cited: c.2,
                     checked_at: ssr::humanise_age(c.3),
+                    day: c.3.format("%b %-d").to_string(),
                 })
                 .collect(),
         });
@@ -2739,7 +3019,7 @@ pub fn App() -> impl IntoView {
 
     view! {
         <Stylesheet id="leptos" href="/pkg/atp.css"/>
-        <Title text="Answer the Crab - keyword question explorer"/>
+        <Title text="monoask - keyword question explorer"/>
         <Router>
             <Shell>
                 <Routes fallback=|| view! { <p class="empty">"Page not found."</p> }.into_view()>
@@ -2747,6 +3027,10 @@ pub fn App() -> impl IntoView {
                     <Route path=StaticSegment("research") view=ResearchPage/>
                     <Route path=(StaticSegment("search"), ParamSegment("id")) view=SearchPage/>
                     <Route path=StaticSegment("briefs") view=BriefsPage/>
+                    <Route path=StaticSegment("articles") view=ArticlesPage/>
+                    <Route path=StaticSegment("people") view=PeoplePage/>
+                    <Route path=StaticSegment("calendar") view=CalendarPage/>
+                    <Route path=StaticSegment("connectors") view=ConnectorsPage/>
                     <Route path=StaticSegment("gap") view=GapPage/>
                     <Route path=StaticSegment("youtube") view=YoutubePage/>
                     <Route path=StaticSegment("pages") view=PagesPage/>
@@ -2770,14 +3054,79 @@ fn Shell(children: Children) -> impl IntoView {
     let location = use_location();
     let public = move || matches!(location.pathname.get().as_str(), "/" | "/welcome" | "/sign-in" | "/sign-out" | "/projects");
     let content = children();
+    // The sidebar folds to a rail of icons; remembered per browser. The
+    // folding only animates once the remembered state is in place, so a
+    // page load does not play it.
+    let collapsed = RwSignal::new(false);
+    let animate = RwSignal::new(false);
+    provide_context(SidebarCollapsed(collapsed));
+    #[cfg(feature = "hydrate")]
+    Effect::new(move |_| {
+        let stored = web_sys::window()
+            .and_then(|w| w.local_storage().ok().flatten())
+            .and_then(|s| s.get_item("atp.sidebar").ok().flatten());
+        collapsed.set(stored.as_deref() == Some("collapsed"));
+        set_timeout(move || animate.set(true), std::time::Duration::from_millis(120));
+    });
+    // A thin orange line along the top edge: how far down the page you are
+    #[cfg(feature = "hydrate")]
+    Effect::new(move |_| {
+        let update = || {
+            let Some(w) = web_sys::window() else { return };
+            let Some(d) = w.document() else { return };
+            let Some(bar) = d.query_selector(".app-progress i").ok().flatten() else { return };
+            let total = d.document_element().map_or(0.0, |e| e.scroll_height() as f64)
+                - w.inner_height().ok().and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let p = if total > 8.0 { (w.scroll_y().unwrap_or(0.0) / total).clamp(0.0, 1.0) } else { 0.0 };
+            if let Some(h) = wasm_bindgen::JsCast::dyn_ref::<web_sys::HtmlElement>(&bar) {
+                let _ = h.style().set_property("transform", &format!("scaleX({p:.4})"));
+            }
+        };
+        update();
+        let a = window_event_listener(leptos::ev::scroll, move |_| update());
+        let b = window_event_listener(leptos::ev::resize, move |_| update());
+        let h = send_wrapper::SendWrapper::new((a, b));
+        on_cleanup(move || {
+            let (a, b) = h.take();
+            a.remove();
+            b.remove();
+        });
+    });
     view! {
-        <div class="app-layout" class:is-public=public>
+        <div class="app-layout" class:is-public=public class:is-collapsed=move || collapsed.get() && !public()
+            data-anim=move || animate.get().then_some("")>
+            {move || (!public()).then(|| view! { <div class="app-progress" aria-hidden="true"><i></i></div> })}
             {move || (!public()).then(|| view! { <AppSidebar/> })}
             <main class="app-main" id="main-content" tabindex="-1">
-                {move || (!public()).then(|| view! { <Breadcrumbs/> })}
-                {content}
+                <div class="app-body">
+                    {move || (!public()).then(|| view! { <Breadcrumbs/> })}
+                    {content}
+                </div>
+                {move || (!public()).then(|| view! { <AppFooter/> })}
             </main>
         </div>
+    }
+}
+
+/// Whether the sidebar is folded to its rail of icons
+#[derive(Clone, Copy)]
+struct SidebarCollapsed(RwSignal<bool>);
+
+/// The workspace footer: the name, the few places worth reaching from
+/// anywhere, and the year
+#[component]
+fn AppFooter() -> impl IntoView {
+    view! {
+        <footer class="app-foot">
+            <a class="app-foot__brand" href="/">"monoask"<i class="wm-dot">"."</i></a>
+            <nav class="app-foot__links" aria-label="Footer">
+                <a href="/projects">"Projects"</a>
+                <a href="/settings">"Settings"</a>
+                <a href="/v1/openapi.yaml">"API"</a>
+                <a href="/">"Home page"</a>
+            </nav>
+            <span class="app-foot__c">"© 2026 monoask"</span>
+        </footer>
     }
 }
 
@@ -2797,7 +3146,7 @@ fn LandingPage() -> impl IntoView {
         <Suspense fallback=|| ()>
             {move || Suspend::new(async move {
                 let clerk = info.await.ok().is_some_and(|i| i.clerk);
-                view! { <crate::landing::MonoaskLanding enter=enter_href(clerk)/> }
+                view! { <crate::landing::CleanLanding enter=enter_href(clerk)/> }
             })}
         </Suspense>
     }
@@ -2809,6 +3158,8 @@ struct SidebarResults {
     keyword: String,
     tabs: Vec<(String, usize)>,
     active: RwSignal<usize>,
+    /// The result's open view (overview, phrases, …), switched from the sidebar too
+    pane: RwSignal<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -2834,6 +3185,7 @@ fn close_sidebar(open: RwSignal<bool>, restore_focus: bool) {
 #[component]
 fn AppSidebar() -> impl IntoView {
     let location = use_location();
+    let SidebarCollapsed(folded) = expect_context::<SidebarCollapsed>();
     let results = expect_context::<RwSignal<Option<SidebarResults>>>();
     let SidebarDisclosure(open) = expect_context::<SidebarDisclosure>();
     Effect::new(move |_| {
@@ -2896,6 +3248,8 @@ fn AppSidebar() -> impl IntoView {
             "Content briefs",
             "M6 3h9l4 4v14H6zM14 3v5h5M9 12h7M9 16h5",
         ),
+        ("/articles", "Articles", "M5 4h14v16H5zM8 8h8M8 12h8M8 16h5"),
+        ("/calendar", "Calendar", "M4 6h16v14H4zM4 10h16M8 3v5M16 3v5"),
         ("/gap", "Keyword gap", "M4 5h6v14H4zM14 9h6v10h-6z"),
         ("/youtube", "YouTube", "M4 5h16v14H4zM10 9l5 3-5 3z"),
         ("/pages", "Pages", "M3 4h18v16H3zM3 9h18M8 9v11"),
@@ -2915,9 +3269,27 @@ fn AppSidebar() -> impl IntoView {
                 }
             }>
             <div class="sidebar-brand-row">
-                <a class="sidebar-brand" href="/research" on:click=move |_| close_sidebar(open, true)>
-                    <span aria-hidden="true">"🦀"</span><span>"answer the crab"</span>
+                <a class="sidebar-brand" href="/research" on:click=move |_| close_sidebar(open, true) aria-label="monoask">
+                    <span class="sidebar-brand__full">"monoask"<i class="wm-dot">"."</i></span>
+                    <span class="sidebar-brand__short" aria-hidden="true">"m"<i class="wm-dot">"."</i></span>
                 </a>
+                <button type="button" class="sidebar-collapse"
+                    aria-label=move || if folded.get() { "Show sidebar" } else { "Hide sidebar" }
+                    title=move || if folded.get() { "Show sidebar" } else { "Hide sidebar" }
+                    aria-pressed=move || folded.get().to_string()
+                    on:click=move |_| {
+                        folded.update(|c| *c = !*c);
+                        #[cfg(feature = "hydrate")]
+                        if let Some(s) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+                            let _ = s.set_item("atp.sidebar", if folded.get_untracked() { "collapsed" } else { "open" });
+                        }
+                    }>
+                    <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                        <rect x="3.5" y="4.5" width="17" height="15" rx="3"/>
+                        <path class="sidebar-collapse__rail" d="M9.5 4.5v15"/>
+                        <path class="sidebar-collapse__chev" d="M15.5 9.5 13 12l2.5 2.5"/>
+                    </svg>
+                </button>
                 <button id="sidebar-menu-toggle" class="sidebar-menu-toggle" type="button"
                     aria-controls="sidebar-navigation" aria-expanded=move || open.get().to_string()
                     on:click=move |_| open.update(|value| *value = !*value)>
@@ -2938,7 +3310,7 @@ fn AppSidebar() -> impl IntoView {
                 <nav class="site-nav sidebar-global-nav" aria-label="Workspace">
                     <p class="sidebar-label">"Workspace"</p>
                     {links.into_iter().map(|(href, label, path)| view! {
-                        <a href=href aria-current=move || {
+                        <a href=href title=label aria-current=move || {
                             let pathname = location.pathname.get();
                             let active = match href {
                                 "/research" => pathname == "/research" || pathname.starts_with("/search/"),
@@ -2959,14 +3331,26 @@ fn AppSidebar() -> impl IntoView {
                     <MySite/>
                 </div>
                 <nav class="site-nav sidebar-global-nav sidebar-bottom-nav" aria-label="Settings">
-                    <a class="sidebar-settings-link" aria-current=move || (location.pathname.get() == "/settings").then_some("page") href="/settings">
+                    <a class="sidebar-settings-link" title="Connectors" aria-current=move || (location.pathname.get() == "/connectors").then_some("page") href="/connectors">
+                        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M9 7V3M15 7V3M7 7h10v4a5 5 0 0 1-10 0zM12 16v5"/>
+                        </svg>
+                        <span>"Connectors"</span>
+                    </a>
+                    <a class="sidebar-settings-link" title="People" aria-current=move || (location.pathname.get() == "/people").then_some("page") href="/people">
+                        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                            <circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0"/><path d="M16 4.5a3.5 3.5 0 0 1 0 7M18 14a6.5 6.5 0 0 1 3.5 6"/>
+                        </svg>
+                        <span>"People"</span>
+                    </a>
+                    <a class="sidebar-settings-link" title="Settings" aria-current=move || (location.pathname.get() == "/settings").then_some("page") href="/settings">
                         <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                             <circle cx="12" cy="12" r="3"/>
                             <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h0a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h0a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v0a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
                         </svg>
                         <span>"Settings"</span>
                     </a>
-                    <a href="/">
+                    <a href="/" title="Home page">
                         <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
                             <path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M10 21v-6h4v6"/>
                         </svg>
@@ -2983,6 +3367,7 @@ fn AppSidebar() -> impl IntoView {
 fn ResultNavigation(navigation: SidebarResults) -> impl IntoView {
     let SidebarDisclosure(open) = expect_context::<SidebarDisclosure>();
     let active_tab = navigation.active;
+    let navigation_pane = navigation.pane;
     let tab_count = navigation.tabs.len();
     #[cfg(feature = "hydrate")]
     let tab_ids = StoredValue::new(
@@ -2992,6 +3377,23 @@ fn ResultNavigation(navigation: SidebarResults) -> impl IntoView {
             .map(|(label, _)| format!("tab-{}", label.to_lowercase()))
             .collect::<Vec<_>>(),
     );
+    // The result's views as links; the marker on the rail slides to the open one
+    let pane = navigation.pane;
+    let marker = RwSignal::new(None::<(f64, f64)>);
+    #[cfg(feature = "hydrate")]
+    Effect::new(move |_| {
+        let i = pane.get();
+        request_animation_frame(move || {
+            use wasm_bindgen::JsCast;
+            let m = document()
+                .query_selector(&format!(".sidebar-section-links [data-pane='{i}']"))
+                .ok()
+                .flatten()
+                .and_then(|l| l.dyn_into::<web_sys::HtmlElement>().ok())
+                .map(|l| (l.offset_top() as f64, l.offset_height() as f64));
+            marker.set(m);
+        });
+    });
     view! {
         <nav class="cat-nav" aria-label="Result navigation">
             <p class="sidebar-label cat-nav__name" title=navigation.keyword.clone()>{navigation.keyword.clone()}</p>
@@ -3002,9 +3404,11 @@ fn ResultNavigation(navigation: SidebarResults) -> impl IntoView {
                     view! {
                         <button type="button" role="tab" id=tab_id aria-controls=panel_id
                             aria-selected=move || (active_tab.get() == index).to_string()
+                            data-inview=move || (active_tab.get() == index && pane.get() == 2).then_some("")
                             tabindex=move || if active_tab.get() == index { "0" } else { "-1" }
                             on:click=move |_| {
                                 active_tab.set(index);
+                                navigation_pane.set(2);
                                 close_sidebar(open, true);
                                 #[cfg(feature = "hydrate")]
                                 request_animation_frame(move || {
@@ -3040,13 +3444,22 @@ fn ResultNavigation(navigation: SidebarResults) -> impl IntoView {
                 }).collect_view()}
             </div>
             <div class="sidebar-section-links">
-                <a href="#start" on:click=move |_| close_sidebar(open, true)>"Where to start"</a>
-                <a href="#topics" on:click=move |_| close_sidebar(open, true)>"Topics"</a>
-                <a href="#intent" title="Intent, competition, trend and CPC per phrase"
-                    on:click=move |_| close_sidebar(open, true)>"Phrases & trends"</a>
-                <a href="#engines" on:click=move |_| close_sidebar(open, true)>"Engines"</a>
-                <a href="#youtube" on:click=move |_| close_sidebar(open, true)>"YouTube"</a>
-                <a href="#ai-answers" on:click=move |_| close_sidebar(open, true)>"AI answers"</a>
+                <span class="section-marker" aria-hidden="true"
+                    style=move || marker.get().map_or("opacity:0".to_string(), |(y, h)| format!("transform:translateY({y:.0}px);height:{h:.0}px"))></span>
+                {result_page::PANES.iter().enumerate().map(|(i, name)| view! {
+                    <button type="button" class="section-link" data-pane=i.to_string()
+                        aria-current=move || (pane.get() == i).then_some("page")
+                        on:click=move |_| {
+                            pane.set(i);
+                            close_sidebar(open, true);
+                            #[cfg(feature = "hydrate")]
+                            if let Some(w) = web_sys::window() {
+                                if w.scroll_y().unwrap_or(0.0) > 400.0 {
+                                    w.scroll_to_with_x_and_y(0.0, 0.0);
+                                }
+                            }
+                        }>{*name}</button>
+                }).collect_view()}
             </div>
         </nav>
     }
@@ -3109,93 +3522,326 @@ fn SearchPage() -> impl IntoView {
 /// asks for one brief on the topic, which is what a writer wants; the member
 /// phrases are the long tail that brief will cover.
 #[component]
-fn Clusters(seed: String, items: Vec<Suggestion>) -> impl IntoView {
+fn Clusters(id: String, seed: String, items: Vec<Suggestion>) -> impl IntoView {
+    use crate::aeo::clusters::{mix, outline, page_kind, trend};
     let all = crate::aeo::cluster(&seed, &items);
     let total = items.len();
     // Singletons are phrases, not topics; they stay in the lists below.
     let clusters: Vec<crate::aeo::Cluster> = all.into_iter().filter(|c| c.len() > 1).collect();
     let in_clusters: usize = clusters.iter().map(|c| c.len()).sum();
     let n = clusters.len();
-    let has_volume = clusters.iter().any(|c| c.volume > 0);
-    let open = RwSignal::new(None::<String>);
-    let show_all = RwSignal::new(false);
+    let has_cpc = clusters.iter().any(|c| c.cpc.is_some());
+    let max_vol = clusters.iter().map(|c| c.volume).max().unwrap_or(1).max(1);
+    // per topic, computed once: kind, mix, 12 months, change a year
+    let facts: Vec<(&'static str, [usize; 4], Vec<i64>, Option<i32>)> = clusters
+        .iter()
+        .map(|c| {
+            let (m, y) = trend(c);
+            (page_kind(c), mix(c), m, y)
+        })
+        .collect();
     const PREVIEW: usize = 12;
+    const GROWING: i32 = 10;
+    let open = RwSignal::new(Vec::<usize>::new());
+    let full = RwSignal::new(Vec::<usize>::new());
+    let show_all = RwSignal::new(false);
+    let query = RwSignal::new(String::new());
+    // 0 searches, 1 phrases, 2 CPC, 3 name, 4 growth
+    let sort = RwSignal::new(0usize);
+    // 0 all, 1 not covered, 2 growing
+    let only = RwSignal::new(0usize);
+    // false table, true map
+    let map = RwSignal::new(false);
+
+    // what the project already has, matched on the topic or any of its phrases
+    let id_c = id.clone();
+    let coverage = LocalResource::new(move || topic_coverage(id_c.clone()));
+    let id_d = id.clone();
+    let diff = LocalResource::new(move || compare_search(id_d.clone()));
+    let data = StoredValue::new(clusters);
+    let facts = StoredValue::new(facts);
+    let seed_s = StoredValue::new(seed);
+    let covered = Memo::new(move |_| {
+        let list: Vec<Covered> = coverage.get().and_then(|r| r.ok()).unwrap_or_default();
+        data.with_value(|c| {
+            c.iter()
+                .map(|t| {
+                    let mut best: Option<Covered> = None;
+                    for k in &list {
+                        let hit = k.topic == t.label.to_lowercase() || t.phrases.iter().any(|p| p.text.to_lowercase() == k.topic);
+                        let rank = |x: &str| match x { "page" => 3, "draft" => 2, _ => 1 };
+                        if hit && best.as_ref().is_none_or(|b| rank(&k.kind) > rank(&b.kind)) {
+                            best = Some(k.clone());
+                        }
+                    }
+                    best
+                })
+                .collect::<Vec<_>>()
+        })
+    });
+    let n_uncovered = Memo::new(move |_| covered.with(|c| c.iter().filter(|x| x.is_none()).count()));
+    let n_growing = facts.with_value(|f| f.iter().filter(|x| x.3.is_some_and(|y| y >= GROWING)).count());
+
+    let order = Memo::new(move |_| {
+        let k = sort.get();
+        data.with_value(|c| {
+            facts.with_value(|f| {
+                let mut idx: Vec<usize> = (0..c.len()).collect();
+                idx.sort_by(|&a, &b| {
+                    let (x, y) = (&c[a], &c[b]);
+                    match k {
+                        1 => y.len().cmp(&x.len()),
+                        2 => y.cpc.unwrap_or(-1.0).total_cmp(&x.cpc.unwrap_or(-1.0)),
+                        3 => x.label.cmp(&y.label),
+                        4 => f[b].3.unwrap_or(i32::MIN).cmp(&f[a].3.unwrap_or(i32::MIN)),
+                        _ => y.volume.cmp(&x.volume),
+                    }
+                });
+                idx
+            })
+        })
+    });
+    let visible = Memo::new(move |_| {
+        let q = query.get().trim().to_lowercase();
+        let filt = only.get();
+        let all = show_all.get() || !q.is_empty() || filt != 0;
+        let ord = order.get();
+        let cov = covered.get();
+        data.with_value(|c| {
+            facts.with_value(|f| {
+                let mut v = vec![false; c.len()];
+                let mut shown = 0;
+                for i in ord {
+                    let hit = q.is_empty() || c[i].label.to_lowercase().contains(&q) || c[i].phrases.iter().any(|p| p.text.to_lowercase().contains(&q));
+                    let pass = match filt {
+                        1 => cov.get(i).is_some_and(|x| x.is_none()),
+                        2 => f[i].3.is_some_and(|y| y >= GROWING),
+                        _ => true,
+                    };
+                    if hit && pass && (all || shown < PREVIEW) {
+                        v[i] = true;
+                        shown += 1;
+                    }
+                }
+                v
+            })
+        })
+    });
+    let id_s = StoredValue::new(id);
 
     view! {
-        <section class="clusters" id="topics">
-            <h2>
-                "Topics" <span class="count">{format!("{n}")}</span>
-            </h2>
-            <p class="hint">
-                {format!(
-                    "{in_clusters} of {total} phrases fall into {n} topics; the rest are one-offs. \
-                     Tick a topic to brief it as a whole."
-                )}
-            </p>
-            <div class="cluster-grid">
-                {clusters.into_iter().enumerate().map(|(i, c)| {
-                    let stem = c.stem.clone();
-                    let stem_for_toggle = stem.clone();
-                    let stem_for_open = stem.clone();
-                    let label = c.label.clone();
-                    let size = c.len();
-                    let vol = c.volume;
-                    let cpc = c.cpc;
-                    let bing = c.bing_volume;
-                    let phrases = c.phrases.clone();
-                    view! {
-                        <div class="cluster" class:hidden-item=move || { i >= PREVIEW && !show_all.get() }>
-                            <label class="cluster-head">
-                                <input type="checkbox" class="pick" value=label.clone()
-                                       aria-label="pick this topic for a content brief"/>
-                                <span class="cluster-label">{label.clone()}</span>
-                            </label>
-                            <div class="cluster-meta">
-                                <span class="count">{format!("{size} phrases")}</span>
-                                {has_volume.then(|| view! {
-                                    <span class="vol" title="summed monthly searches on Google">
-                                        {format_volume(vol)}
-                                    </span>
-                                })}
-                                // Not when it is the same number: on a Bing run the
-                                // volume already is Bing's.
-                                {bing.filter(|b| *b > 0 && *b != vol).map(|b| view! {
-                                    <span class="vol bing" title="summed monthly searches on Bing">
-                                        {format!("{} Bing", format_volume(b))}
-                                    </span>
-                                })}
-                                {cpc.map(|c| view! { <span class="cpc">{format!("${c:.2}")}</span> })}
-                                <button class="cluster-toggle"
-                                        on:click=move |_| open.update(|o| {
-                                            *o = if o.as_deref() == Some(&stem_for_toggle) { None }
-                                                 else { Some(stem_for_toggle.clone()) };
-                                        })>
-                                    {move || if open.get().as_deref() == Some(&stem_for_open) { "hide" } else { "show" }}
+        <section class="clusters tp-table" id="topics">
+            <div class="tt-hd">
+                <h2>"Topics" <span class="count">{format!("{n}")}</span></h2>
+                <span class="tt-k">{format!("{in_clusters} of {total} phrases · one article per topic; open one to see what it should cover")}</span>
+            </div>
+            <div class="tt-tools">
+                <input type="search" class="pt-filter" placeholder="Filter topics" aria-label="Filter topics"
+                    prop:value=move || query.get() on:input=move |e| query.set(event_target_value(&e))/>
+                <div class="rs-seg" role="tablist" aria-label="Show">
+                    <button type="button" class="rs-seg__o" data-on=move || (only.get() == 0).then_some("") on:click=move |_| only.set(0)>"All "<span class="rs-n">{n}</span></button>
+                    <button type="button" class="rs-seg__o" data-on=move || (only.get() == 1).then_some("") on:click=move |_| only.set(1)>"Not covered "<span class="rs-n">{move || n_uncovered.get()}</span></button>
+                    <button type="button" class="rs-seg__o" data-on=move || (only.get() == 2).then_some("") on:click=move |_| only.set(2)>"Growing "<span class="rs-n">{n_growing}</span></button>
+                </div>
+                <select class="pt-kind" aria-label="Sort topics" prop:value=move || sort.get().to_string()
+                    on:change=move |e| sort.set(event_target_value(&e).parse().unwrap_or(0))>
+                    <option value="0">"Sort: searches"</option>
+                    <option value="4">"Sort: growth"</option>
+                    <option value="1">"Sort: phrases"</option>
+                    {has_cpc.then(|| view! { <option value="2">"Sort: CPC"</option> })}
+                    <option value="3">"Sort: name"</option>
+                </select>
+                <div class="rs-seg" role="tablist" aria-label="View">
+                    <button type="button" class="rs-seg__o" data-on=move || (!map.get()).then_some("") on:click=move |_| map.set(false)>"Table"</button>
+                    <button type="button" class="rs-seg__o" data-on=move || map.get().then_some("") on:click=move |_| map.set(true)>"Map"</button>
+                </div>
+            </div>
+
+            // ---- map: size is searches, colour is growth ----
+            <div class="tm-wrap" hidden=move || !map.get()>
+                <div class="tm-scale">"falling "<i data-g="0"></i><i data-g="1"></i><i data-g="2"></i><i data-g="3"></i><i data-g="4"></i>" growing · click a topic to open it"</div>
+                <div class="tm">
+                    {move || {
+                        let vis = visible.get();
+                        let ord = order.get();
+                        let picked: Vec<usize> = ord.into_iter().filter(|i| vis.get(*i).copied().unwrap_or(false)).take(24).collect();
+                        let tot: i64 = data.with_value(|c| picked.iter().map(|i| c[*i].volume.max(1)).sum::<i64>()).max(1);
+                        picked.into_iter().map(|i| {
+                            let (label, vol) = data.with_value(|c| (c[i].label.clone(), c[i].volume));
+                            let y = facts.with_value(|f| f[i].3);
+                            let g = match y { Some(v) if v >= 40 => 4, Some(v) if v >= GROWING => 3, Some(v) if v > -GROWING => 1, Some(_) => 0, None => 1 };
+                            // area as a share of 12 columns x rows; the grid packs them
+                            let share = vol.max(1) as f64 / tot as f64;
+                            let cells = (share * 72.0).round().max(2.0) as usize;
+                            let cols = cells.clamp(2, 6).min(12);
+                            let rows = cells.div_ceil(cols).clamp(1, 4);
+                            let short = label.to_lowercase().replace(&seed_s.get_value().to_lowercase(), "").trim().to_string();
+                            let name = if short.is_empty() { label.clone() } else { short };
+                            view! {
+                                <button type="button" class="tm-c" data-g=g style=format!("grid-column:span {cols};grid-row:span {rows}") title=label.clone()
+                                    on:click=move |_| { map.set(false); open.update(|o| if !o.contains(&i) { o.push(i) }); }>
+                                    <b>{name}</b>
+                                    <span>{format!("{}{}", format_volume(vol), y.map(|v| format!(" · {}{v}%", if v > 0 { "+" } else { "" })).unwrap_or_default())}</span>
                                 </button>
-                            </div>
-                            {
-                                let stem_for_list = stem.clone();
-                                move || (open.get().as_deref() == Some(&stem_for_list)).then(|| view! {
-                                    <ul class="q-list cluster-list">
-                                        {phrases.iter().map(|p| {
-                                            let v = p.search_volume.map(|v| view! {
-                                                <span class="vol">{format_volume(v)}</span>
-                                            });
-                                            view! { <li>{p.text.clone()} {v}</li> }
+                            }
+                        }).collect_view()
+                    }}
+                </div>
+            </div>
+
+            // ---- table ----
+            <div hidden=move || map.get()>
+            <div class="tt-r tt-r--h"><span></span><span></span><span>"Topic"</span><span>"Type"</span><span>"Mix"</span><span class="tt-n">"Searches / mo"</span><span>"12 months"</span><span>"On your site"</span></div>
+            <For each=move || order.get() key=|i| *i children=move |i| {
+                let c = data.with_value(|d| d[i].clone());
+                let (kind, mx, months, yoy) = facts.with_value(|f| f[i].clone());
+                let is_open = move || open.with(|o| o.contains(&i));
+                let width = format!("width:{:.0}%", c.volume as f64 / max_vol as f64 * 100.0);
+                let first = c.volume == max_vol;
+                let tot = mx.iter().sum::<usize>().max(1) as f64;
+                let pick_ref = NodeRef::<leptos::html::Input>::new();
+                let label_s = StoredValue::new(c.label.clone());
+                let (sections, faq) = outline(&seed_s.get_value(), &c);
+                let phrase_set: Vec<String> = c.phrases.iter().map(|p| p.text.clone()).collect();
+                let top = RwSignal::new(None::<Result<TopicTop, String>>);
+                let checking = RwSignal::new(false);
+                view! {
+                    <div class="tt-item" hidden=move || !visible.with(|v| v.get(i).copied().unwrap_or(false))>
+                        <div class="tt-r" data-open=move || is_open().then_some("")>
+                            <input type="checkbox" class="pick" node_ref=pick_ref value=c.label.clone() aria-label=format!("Brief the topic {}", c.label)/>
+                            <button type="button" class="tt-chev" aria-expanded=move || is_open().to_string() aria-label="Open the topic"
+                                on:click=move |_| open.update(|o| if let Some(p) = o.iter().position(|x| *x == i) { o.remove(p); } else { o.push(i); })>
+                                <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M6 4l4 4-4 4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                            </button>
+                            <span class="tt-name" title=c.label.clone()><b>{c.label.clone()}</b><em>{format!("{} phrases", c.len())}</em></span>
+                            <span><span class="tt-type" data-k=kind>{kind}</span></span>
+                            <span class="tt-mix" title=format!("{} questions · {} comparisons · {} with prepositions · {} other", mx[0], mx[1], mx[2], mx[3])>
+                                {mx.iter().enumerate().filter(|(_, v)| **v > 0).map(|(k, v)| view! { <i data-m=k style=format!("width:{:.1}%", *v as f64 / tot * 100.0)></i> }).collect_view()}
+                            </span>
+                            <span class="tt-vol"><span class="tt-bar" data-top=first.then_some("")><i style=width></i></span><b>{format_volume(c.volume)}</b></span>
+                            <span class="tt-tr">
+                                {(!months.is_empty()).then(|| view! { <Sparkline values=months.clone()/> })}
+                                {yoy.map(|y| view! { <em data-up=(y >= GROWING).then_some("")>{format!("{}{y}%", if y > 0 { "+" } else { "" })}</em> })}
+                            </span>
+                            <span class="tt-cov">{move || match covered.with(|c| c.get(i).cloned().flatten()) {
+                                None if coverage.get().is_none() => view! { <span class="bf-k">"…"</span> }.into_any(),
+                                None => view! { <span data-no="">"Not covered"</span> }.into_any(),
+                                Some(k) if k.kind == "page" => view! { <span title=k.at.clone()>"Page"</span> }.into_any(),
+                                Some(k) if k.kind == "draft" => view! { <a href=format!("/brief/{}", k.at)>"Draft written"</a> }.into_any(),
+                                Some(k) => view! { <a href=format!("/brief/{}", k.at)>"Brief"</a> }.into_any(),
+                            }}</span>
+                        </div>
+                        <div class="tt-ex tt-panel" hidden=move || !is_open()>
+                            <div class="tt-pg">
+                                <div class="tt-box">
+                                    <h4>"What the article should cover" <span>{format!("{} phrases in {} sections{}", c.len(), sections.len(), c.cpc.map(|x| format!(" · CPC ${x:.2}")).unwrap_or_default())}</span></h4>
+                                    <ul class="tt-ol">
+                                        {sections.iter().map(|s| view! {
+                                            <li><div><b><em>"H2"</em>{s.title.clone()}</b>
+                                                <span>{s.phrases.iter().skip(1).take(4).cloned().collect::<Vec<_>>().join(" · ")}{(s.phrases.len() > 5).then(|| format!(" · +{}", s.phrases.len() - 5))}</span></div>
+                                                <i>{if s.volume > 0 { format_volume(s.volume) } else { String::new() }}</i></li>
                                         }).collect_view()}
                                     </ul>
-                                })
-                            }
+                                    {(!faq.is_empty()).then(|| view! {
+                                        <div class="tt-faq"><span class="bf-k">{format!("FAQ · {} question{}", faq.len(), if faq.len() == 1 { "" } else { "s" })}</span>
+                                            <ul>{faq.iter().take(6).map(|q| view! { <li>{q.clone()}</li> }).collect_view()}</ul></div>
+                                    })}
+                                </div>
+                                <div class="tt-side">
+                                    <div class="tt-box">
+                                        <h4>"Top on Google" <span>"for the topic's name"</span></h4>
+                                        {move || match top.get() {
+                                            None => view! { <p class="bf-k">"Who ranks for it and whether your site is there. About $0.002."</p> }.into_any(),
+                                            Some(Err(e)) => view! { <p class="error">{e}</p> }.into_any(),
+                                            Some(Ok(t)) => view! {
+                                                <ol class="tt-serp">
+                                                    {t.domains.iter().take(3).map(|d| view! { <li data-you=(d == &t.site).then_some("")>{d.clone()}</li> }).collect_view()}
+                                                </ol>
+                                                <p class="tt-you" data-in=t.site_rank.is_some().then_some("")>{match (t.site.is_empty(), t.site_rank) {
+                                                    (true, _) => "Set your site in Settings to see where it ranks.".to_string(),
+                                                    (false, Some(r)) => format!("{} is #{r}", t.site),
+                                                    (false, None) => format!("{} is not in the top 10", t.site),
+                                                }}</p>
+                                            }.into_any(),
+                                        }}
+                                        <button type="button" class="bf-btn tt-check" disabled=move || checking.get()
+                                            on:click=move |_| {
+                                                checking.set(true);
+                                                let (id, t) = (id_s.get_value(), label_s.get_value());
+                                                leptos::task::spawn_local(async move {
+                                                    let r = topic_top_check(id, t).await.map_err(|e| plain_error(&e));
+                                                    top.set(Some(r));
+                                                    checking.set(false);
+                                                });
+                                            }>
+                                            {move || if checking.get() { "Checking…" } else if top.get().is_some() { "Check again" } else { "Check Google" }}
+                                        </button>
+                                    </div>
+                                    <div class="tt-box">
+                                        <h4>"Since the last run"</h4>
+                                        {move || {
+                                            let d = diff.get().and_then(|r| r.ok()).flatten();
+                                            match d {
+                                                None => view! { <p class="bf-k">"Nothing to compare yet: this is the first run of the keyword."</p> }.into_any(),
+                                                Some(d) => {
+                                                    let new: Vec<Suggestion> = d.added.iter().filter(|p| phrase_set.contains(&p.text)).cloned().collect();
+                                                    if new.is_empty() {
+                                                        view! { <p class="bf-k">"No new phrases in this topic."</p> }.into_any()
+                                                    } else {
+                                                        view! { <ul class="tt-new">{new.into_iter().take(5).map(|p| view! {
+                                                            <li><span><i>"new"</i>{p.text}</span><em>{p.search_volume.map(format_volume).unwrap_or_default()}</em></li>
+                                                        }).collect_view()}</ul> }.into_any()
+                                                    }
+                                                }
+                                            }
+                                        }}
+                                    </div>
+                                </div>
+                            </div>
+                            <details class="tt-allp">
+                                <summary>{format!("All {} phrases, to brief one by one", c.len())}</summary>
+                                <div>
+                                {c.phrases.iter().enumerate().map(|(j, p)| view! {
+                                    <label class="tt-p" hidden={move || j > 7 && !full.with(|f| f.contains(&i))}>
+                                        <input type="checkbox" class="pick" value=p.text.clone() aria-label=format!("Brief {}", p.text)/>
+                                        <span>{p.text.clone()}</span>
+                                        <em>{p.search_volume.map(format_volume).unwrap_or_default()}</em>
+                                    </label>
+                                }).collect_view()}
+                                {(c.len() > 8).then(|| {
+                                    let extra = c.len() - 8;
+                                    view! {
+                                        <button type="button" class="tt-more" on:click=move |_| full.update(|f| if let Some(p) = f.iter().position(|x| *x == i) { f.remove(p); } else { f.push(i); })>
+                                            {move || if full.with(|f| f.contains(&i)) { "Show fewer".to_string() } else { format!("+{extra} more phrases") }}
+                                        </button>
+                                    }
+                                })}
+                                </div>
+                            </details>
+                            <div class="tt-acts">
+                                <button type="button" class="bf-btn bf-btn--primary" on:click=move |_| {
+                                    #[cfg(feature = "hydrate")]
+                                    if let Some(el) = pick_ref.get() {
+                                        // click() ticks it and fires the bubbling change the brief bar counts
+                                        if !el.checked() {
+                                            el.click();
+                                        }
+                                    }
+                                    #[cfg(not(feature = "hydrate"))]
+                                    let _ = pick_ref;
+                                }>"Tick for a brief"</button>
+                                <span class="bf-k">"Then Create brief at the bottom of the page."</span>
+                            </div>
                         </div>
-                    }
-                }).collect_view()}
-            </div>
+                    </div>
+                }
+            }/>
             {(n > PREVIEW).then(|| view! {
-                <button class="expand" on:click=move |_| show_all.update(|s| *s = !*s)>
-                    {move || if show_all.get() { "Show fewer topics".to_string() }
-                             else { format!("+{} more topics", n - PREVIEW) }}
+                <button type="button" class="tt-all" hidden=move || only.get() != 0 on:click=move |_| show_all.update(|v| *v = !*v)>
+                    {move || if show_all.get() { "Show fewer".to_string() } else { format!("Show all {n} topics ›") }}
                 </button>
             })}
+            </div>
         </section>
     }
 }
@@ -3407,143 +4053,99 @@ fn IntentBreakdown(
     let matched_bar = matched.clone();
     let matched_more = matched.clone();
 
+    // the phrase open in the side pane
+    let focus = RwSignal::new(None::<Suggestion>);
+    let max_vol = classified.iter().filter_map(|(_, s)| s.search_volume).max().unwrap_or(1).max(1);
+    let all_items = StoredValue::new(classified.iter().map(|(_, s)| s.clone()).collect::<Vec<_>>());
+    let mix: Vec<(&'static str, &'static str, usize)> = stats.iter().map(|(i, n, _)| (i.slug(), i.label(), *n)).collect();
+    let th = move |key: &'static str, label: &'static str, title: &'static str, num: bool| view! {
+        <th class=if num { "num" } else { "" } title=title>
+            <button type="button" class="pt2-sort" data-on=move || (sort.get() == key).then_some("") on:click=move |_| sort.set(key)>{label}</button>
+        </th>
+    };
+
     view! {
-        <section class="intent" id="intent">
-            <h2>"Phrases" <span class="count">{format!("{total}")}</span></h2>
+        <section class="intent pt2" id="intent">
+            <div class="pt2-hd">
+                <h2>"Phrases" <span class="count">{format!("{total}")}</span></h2>
+                <span class="bf-k">"click a column to sort · click a phrase for its details · tick phrases to brief them"</span>
+            </div>
             {(stats_n == 1).then(|| view! {
                 <p class="hint">{format!("All {}: one kind of search, so no intent column.", one_intent.to_lowercase())}</p>
             })}
-
-            <div class="intent-chips" class:hidden-item=!show_intent>
-                {stats.into_iter().map(|(intent, n, median)| {
-                    let slug = intent.slug();
-                    let share = n * 100 / total.max(1);
-                    view! {
-                        <button
-                            class=format!("chip chip-{slug}")
-                            class:on=move || active.get() == Some(slug)
-                            title=intent.advice()
-                            on:click=move |_| active.update(|a| {
-                                *a = if *a == Some(slug) { None } else { Some(slug) };
-                            })>
-                            <span class="chip-label">{intent.label()}</span>
-                            <span class="chip-n">{format!("{n}")}</span>
-                            <span class="chip-meta">
-                                {match median {
-                                    Some(c) => format!("{share}% · ${c:.2}"),
-                                    None => format!("{share}%"),
-                                }}
-                            </span>
-                        </button>
-                    }
-                }).collect_view()}
-            </div>
-
-            // The advice for whichever group is selected, instead of repeating
-            // all four paragraphs whether or not they are relevant.
-            {move || active.get().and_then(|slug| {
-                order.iter().find(|i| i.slug() == slug).map(|i| view! {
-                    <p class="intent-advice">{i.advice()}</p>
-                })
+            {show_intent.then(|| view! {
+                <div class="pt2-mix">
+                    <div class="pt2-mix__l">{mix.iter().map(|(slug, label, n)| view! {
+                        <span><i data-i=*slug></i><b>{format!("{}%", n * 100 / total.max(1))}</b>{*label}</span>
+                    }).collect_view()}</div>
+                    <div class="pt2-mix__bar">{mix.iter().map(|(slug, _, n)| view! {
+                        <i data-i=*slug style=format!("flex:{} 1 0", (*n).max(1))></i>
+                    }).collect_view()}</div>
+                </div>
             })}
 
-            <div class="table-bar">
-                <input type="search" class="domain-input" placeholder="Filter phrases"
+            <div class="pt2-bar">
+                <input type="search" class="pt-filter" placeholder="Filter phrases"
                        aria-label="Filter phrases"
                        on:input=move |ev| { limit.set(25); query.set(event_target_value(&ev)) }
                        prop:value=move || query.get()/>
-                <select class="sort-select" aria-label="Sort by"
-                        on:change=move |ev| sort.set(match event_target_value(&ev).as_str() {
-                            "cpc" => "cpc",
-                            "competition" => "competition",
-                            "trend" => "trend",
-                            "bing" => "bing",
-                            "ai" => "ai",
-                            "alpha" => "alpha",
-                            _ => "volume",
-                        })>
-                    <option value="volume">"Most searched"</option>
-                    {has_bing.then(|| view! { <option value="bing">"Most searched on Bing"</option> })}
-                    {has_ai.then(|| view! { <option value="ai">"Most asked"</option> })}
-                    <option value="cpc">"Highest CPC"</option>
-                    <option value="competition">"Least competition"</option>
-                    <option value="trend">"Fastest growing"</option>
-                    <option value="alpha">"A-Z"</option>
-                </select>
-                {(!has_trend).then(|| view! {
-                    <span class="hint">
-                        "No trend data for this run; Run again fetches it."
-                    </span>
-                })}
-                {(bing_possible && !has_bing && !is_bing_run).then(|| view! {
-                    <span class="hint">
-                        "No Bing numbers for this run; Run again fetches them."
-                    </span>
-                })}
-                {(!ai_fetched).then(|| view! {
-                    <span class="hint">"No Asked figures for this run; Run again fetches them."</span>
+                {show_intent.then(|| view! {
+                    <div class="rs-seg" role="tablist" aria-label="Intent">
+                        <button type="button" class="rs-seg__o" data-on=move || active.get().is_none().then_some("") on:click=move |_| active.set(None)>"All "<span class="rs-n">{total}</span></button>
+                        {stats.iter().map(|(intent, n, median)| {
+                            let slug = intent.slug();
+                            let tip = match median { Some(c) => format!("{} · median CPC ${c:.2}", intent.advice()), None => intent.advice().to_string() };
+                            view! {
+                                <button type="button" class="rs-seg__o" title=tip data-on=move || (active.get() == Some(slug)).then_some("")
+                                    on:click=move |_| active.update(|a| *a = if *a == Some(slug) { None } else { Some(slug) })>
+                                    {intent.label()}" "<span class="rs-n">{*n}</span>
+                                </button>
+                            }
+                        }).collect_view()}
+                    </div>
                 })}
                 {(has_trend && n_rising > 0).then(|| view! {
-                    <button class="chip chip-rising" class:on=move || rising.get()
+                    <button type="button" class="pt2-tg" data-on=move || rising.get().then_some("")
                             title="Search volume up at least 20% over the past year"
-                            on:click=move |_| { limit.set(25); rising.update(|r| *r = !*r) }>
-                        <span class="chip-label">"Rising"</span>
-                        <span class="chip-meta">{format!("{n_rising} phrases")}</span>
-                    </button>
+                            on:click=move |_| { limit.set(25); rising.update(|r| *r = !*r) }>"Rising "<span>{n_rising}</span></button>
                 })}
                 {(has_ai && n_asked > 0).then(|| view! {
-                    <button class="chip chip-asked" class:on=move || asked.get()
+                    <button type="button" class="pt2-tg" data-on=move || asked.get().then_some("")
                             title="Words of this phrase turn up in questions at least 5% as often as the phrase is googled. Asked of assistants, not typed into Google."
-                            on:click=move |_| { limit.set(25); asked.update(|a| *a = !*a) }>
-                        <span class="chip-label">"Asked, not googled"</span>
-                        <span class="chip-meta">{format!("{n_asked} phrases")}</span>
-                    </button>
+                            on:click=move |_| { limit.set(25); asked.update(|a| *a = !*a) }>"Asked, not googled "<span>{n_asked}</span></button>
                 })}
                 {(has_competition && n_overlooked > 0).then(|| view! {
-                    <button class="chip chip-overlooked" class:on=move || overlooked.get()
+                    <button type="button" class="pt2-tg" data-on=move || overlooked.get().then_some("")
                             title="Searched at least 100 times a month with a paid competition index under 30"
-                            on:click=move |_| { limit.set(25); overlooked.update(|o| *o = !*o) }>
-                        <span class="chip-label">"Overlooked"</span>
-                        <span class="chip-meta">{format!("{n_overlooked} phrases")}</span>
-                    </button>
+                            on:click=move |_| { limit.set(25); overlooked.update(|o| *o = !*o) }>"Overlooked "<span>{n_overlooked}</span></button>
                 })}
                 <span class="filter-count">
                     {move || {
                         let n = matched_bar();
-                        if n == total { format!("{total} phrases") }
-                        else { format!("{n} of {total}") }
+                        if n == total { format!("{total} phrases") } else { format!("{n} of {total}") }
                     }}
                 </span>
             </div>
+            {move || active.get().and_then(|slug| {
+                order.iter().find(|i| i.slug() == slug).map(|i| view! { <p class="intent-advice pt2-advice">{i.advice()}</p> })
+            })}
+            {(!has_trend).then(|| view! { <p class="hint pt2-pad">"No trend data for this run; Run again fetches it."</p> })}
+            {(bing_possible && !has_bing && !is_bing_run).then(|| view! { <p class="hint pt2-pad">"No Bing numbers for this run; Run again fetches them."</p> })}
+            {(!ai_fetched).then(|| view! { <p class="hint pt2-pad">"No Asked figures for this run; Run again fetches them."</p> })}
 
+            <div class="pt2-split" data-pane=move || focus.with(|f| f.is_some()).then_some("")>
             <div class="phrase-table-scroll" role="region" tabindex="0" aria-label="Phrases and trends data">
-            <table class="intent-table">
+            <table class="intent-table pt2-t" data-intent=show_intent.then_some("")>
                 <thead>
                     <tr>
                         <th class="pick-col"><span class="visually-hidden">"Pick"</span></th>
-                        <th>"Phrase"</th>
-                        <th class="num">{if is_bing_run { "Searches on Bing" } else { "Searches" }}</th>
-                        {has_bing.then(|| view! {
-                            <th class="num" title="Monthly searches on Bing, from Microsoft Advertising">
-                                "Bing"
-                            </th>
-                        })}
-                        <th class="num">"CPC"</th>
-                        {has_competition.then(|| view! {
-                            <th class="num" title="How many advertisers bid on this phrase, 0-100">
-                                "Competition"
-                            </th>
-                        })}
-                        {has_trend.then(|| view! {
-                            <th class="num" title="Twelve months of volume, and the change over the year">
-                                "Trend"
-                            </th>
-                        })}
-                        {has_ai.then(|| view! {
-                            <th class="num" title="How often this phrase's words appear in questions (DataForSEO, modelled from Google's People Also Ask). A relative figure, not a count of AI queries; twelve months alongside.">
-                                "Asked"
-                            </th>
-                        })}
+                        {th("alpha", "Phrase", "", false)}
+                        {th("volume", if is_bing_run { "Searches on Bing" } else { "Searches" }, "Monthly searches", true)}
+                        {has_bing.then(|| th("bing", "Bing", "Monthly searches on Bing, from Microsoft Advertising", true))}
+                        {has_trend.then(|| th("trend", "Trend, a year", "Twelve months of volume, and the change over the year", true))}
+                        {has_ai.then(|| th("ai", "Asked", "How often this phrase's words appear in questions (DataForSEO, modelled from Google's People Also Ask). A relative figure, not a count of AI queries.", true))}
+                        {th("cpc", "CPC", "Cost per click", true)}
+                        {has_competition.then(|| th("competition", "Competition", "How many advertisers bid on this phrase, 0-100; sorted least first", false))}
                         {show_intent.then(|| view! { <th>"Intent"</th> })}
                     </tr>
                 </thead>
@@ -3552,82 +4154,52 @@ fn IntentBreakdown(
                         let all = rows();
                         let shown = limit.get().min(all.len());
                         all.into_iter().take(shown).map(|(intent, s)| {
-                            let href = format!(
-                                "https://www.google.com/search?q={}",
-                                urlencode(&s.text)
-                            );
+                            let s_f = s.clone();
+                            let text_f = s.text.clone();
+                            let is_focus = move || focus.with(|f| f.as_ref().is_some_and(|f| f.text == text_f));
+                            let vol_w = s.search_volume.map(|v| v as f64 / max_vol as f64 * 100.0).unwrap_or(0.0);
                             view! {
-                                <tr>
+                                <tr data-focus=move || is_focus().then_some("")>
                                     <td class="pick-col">
-                                        <input type="checkbox" class="pick" value=s.text.clone()
-                                               aria-label=format!("Pick {}", s.text)/>
+                                        <input type="checkbox" class="pick" value=s.text.clone() aria-label=format!("Pick {}", s.text)/>
                                     </td>
                                     <td>
-                                        <a href=href target="_blank" rel="noreferrer">
-                                            {s.text.clone()}
-                                        </a>
+                                        <button type="button" class="pt2-ph" on:click=move |_| focus.update(|f| {
+                                            *f = if f.as_ref().is_some_and(|f| f.text == s_f.text) { None } else { Some(s_f.clone()) };
+                                        })>{s.text.clone()}</button>
                                     </td>
                                     <td class="num">
-                                        {s.search_volume.map(format_volume).unwrap_or_default()}
+                                        <span class="pt2-vol"><i style=format!("width:{:.1}%", vol_w.max(1.5))></i><b>{s.search_volume.map(format_volume).unwrap_or_default()}</b></span>
                                     </td>
-                                    {has_bing.then(|| view! {
-                                        <td class="num bing-cell">
-                                            {s.bing_volume.map(format_volume).unwrap_or_default()}
-                                        </td>
-                                    })}
-                                    <td class="num cpc-cell">
-                                        {s.cpc.filter(|c| *c > 0.0)
-                                            .map(|c| format!("${c:.2}"))
-                                            .unwrap_or_default()}
-                                    </td>
-                                    {has_competition.then(|| {
-                                        let c = s.competition;
-                                        let low = is_overlooked(&s);
-                                        view! {
-                                            <td class="num">
-                                                <span class=if low { "comp comp-low" } else { "comp" }>
-                                                    {c.map(|c| c.to_string()).unwrap_or_default()}
-                                                </span>
-                                            </td>
-                                        }
-                                    })}
+                                    {has_bing.then(|| view! { <td class="num bing-cell">{s.bing_volume.map(format_volume).unwrap_or_default()}</td> })}
                                     {has_trend.then(|| {
                                         let monthly = s.monthly.clone();
                                         let t = s.trend_yearly;
-                                        // Class and sign decided here: the view
-                                        // macro reads ">=" as the end of a tag.
-                                        let cls = match t {
-                                            Some(t) if t >= 20 => "trend up",
-                                            Some(t) if t <= -20 => "trend down",
-                                            _ => "trend",
-                                        };
-                                        let label = t.map(|t| format!("{}{}%", if t > 0 { "+" } else { "" }, group_thousands(t as i64)));
+                                        let up = t.is_some_and(|t| t >= 20);
+                                        let label = t.map(|t| format!("{}{}%", if t > 0 { "+" } else { "" }, short_pct(t)));
                                         view! {
-                                            <td class="num trend-cell">
-                                                <Sparkline values=monthly/>
-                                                {label.map(|l| view! { <span class=cls>{l}</span> })}
+                                            <td class="num">
+                                                <span class="pt2-tr" data-up=up.then_some("")><Sparkline values=monthly/>{label.map(|l| view! { <em>{l}</em> })}</span>
                                             </td>
                                         }
                                     })}
                                     {has_ai.then(|| {
-                                        let ai = s.ai_volume;
-                                        let months = s.ai_monthly.clone();
+                                        let ai = s.ai_volume.filter(|v| *v > 0);
                                         let hot = s.is_asked();
+                                        view! { <td class="num"><span class="pt2-ask" data-hot=hot.then_some("")>{ai.map(format_volume).unwrap_or_else(|| "–".into())}</span></td> }
+                                    })}
+                                    <td class="num">{s.cpc.filter(|c| *c > 0.0).map(|c| format!("${c:.2}")).unwrap_or_else(|| "–".into())}</td>
+                                    {has_competition.then(|| {
+                                        let c = s.competition.unwrap_or(0);
+                                        let low = is_overlooked(&s);
                                         view! {
-                                            <td class="num trend-cell">
-                                                <Sparkline values=months/>
-                                                <span class=if hot { "comp comp-low" } else { "comp" }>
-                                                    {ai.map(format_volume).unwrap_or_default()}
-                                                </span>
-                                            </td>
+                                            <td><span class="pt2-meter" data-low=low.then_some("") title=s.competition.map(|c| format!("competition {c} of 100")).unwrap_or_default()>
+                                                {(0..5).map(|k| view! { <i data-f=(s.competition.is_some() && c > k * 20).then_some("")></i> }).collect_view()}
+                                            </span></td>
                                         }
                                     })}
                                     {show_intent.then(|| view! {
-                                        <td>
-                                            <span class=format!("tag tag-{}", intent.slug())>
-                                                {intent.label()}
-                                            </span>
-                                        </td>
+                                        <td><span class="pt2-int" data-i=intent.slug()><i></i>{intent.label()}</span></td>
                                     })}
                                 </tr>
                             }
@@ -3635,6 +4207,8 @@ fn IntentBreakdown(
                     }}
                 </tbody>
             </table>
+            </div>
+            {move || focus.get().map(|f| view! { <PhrasePane s=f items=all_items.get_value() on_close=Callback::new(move |_| focus.set(None))/> })}
             </div>
 
             {move || {
@@ -3650,6 +4224,68 @@ fn IntentBreakdown(
                 <p class="empty">"No phrases match that filter."</p>
             })}
         </section>
+    }
+}
+
+/// 246567 as "247K": a growth that big reads as a size, not a figure.
+fn short_pct(t: i32) -> String {
+    if t.abs() >= 10_000 { format!("{}K", (t as f64 / 1000.0).round() as i64) } else { group_thousands(t as i64) }
+}
+
+/// One phrase up close: its numbers, twelve months, and the phrases made of
+/// the same words, with the links out.
+#[component]
+fn PhrasePane(s: Suggestion, items: Vec<Suggestion>, on_close: Callback<()>) -> impl IntoView {
+    let words = |t: &str| { let mut w: Vec<String> = t.to_lowercase().split_whitespace().map(String::from).collect(); w.sort(); w.dedup(); w };
+    let mine = words(&s.text);
+    let same: Vec<Suggestion> = items.iter().filter(|o| o.text != s.text && words(&o.text) == mine).cloned().collect();
+    // phrases that hold every word of this one and add a little
+    let longer: Vec<Suggestion> = {
+        let mut v: Vec<Suggestion> = items.iter().filter(|o| {
+            let w = words(&o.text);
+            o.text != s.text && w.len() > mine.len() && w.len() <= mine.len() + 2 && mine.iter().all(|m| w.contains(m))
+        }).cloned().collect();
+        v.sort_by_key(|o| std::cmp::Reverse(o.search_volume));
+        v.truncate(8);
+        v
+    };
+    let t = s.trend_yearly;
+    let monthly = s.monthly.clone();
+    let line = if monthly.len() > 1 {
+        let max = monthly.iter().copied().max().unwrap_or(1).max(1) as f64;
+        let n = (monthly.len() - 1) as f64;
+        monthly.iter().enumerate().map(|(i, v)| format!("{:.1},{:.1}", i as f64 / n * 300.0, 56.0 - *v as f64 / max * 50.0)).collect::<Vec<_>>().join(" ")
+    } else { String::new() };
+    let google = format!("https://www.google.com/search?q={}", urlencode(&s.text));
+    let comp = match s.competition { Some(c) if c >= 67 => "high", Some(c) if c >= 34 => "medium", Some(_) => "low", None => "unknown" };
+    view! {
+        <aside class="pt2-pane" aria-label=format!("Details for {}", s.text)>
+            <div class="pt2-pane__hd">
+                <h4>{s.text.clone()}</h4>
+                <button type="button" class="pt2-x" aria-label="Close" on:click=move |_| on_close.run(())>"×"</button>
+            </div>
+            <span class="bf-k">{format!("{}{}", crate::aeo::classify(&s.text).label(), if same.is_empty() { String::new() } else { format!(" · {} other word order{}", same.len(), if same.len() == 1 { "" } else { "s" }) })}</span>
+            <div class="pt2-st">
+                <div><b>{s.search_volume.map(format_volume).unwrap_or_else(|| "–".into())}</b><span>"searches a month"</span></div>
+                <div><b data-up=t.is_some_and(|t| t >= 20).then_some("")>{t.map(|t| format!("{}{}%", if t > 0 { "+" } else { "" }, group_thousands(t as i64))).unwrap_or_else(|| "–".into())}</b><span>"change over a year"</span></div>
+                <div><b>{s.cpc.filter(|c| *c > 0.0).map(|c| format!("${c:.2}")).unwrap_or_else(|| "–".into())}</b><span>{format!("CPC · competition {comp}")}</span></div>
+                <div><b>{s.ai_volume.filter(|v| *v > 0).map(format_volume).unwrap_or_else(|| "–".into())}</b><span>"asked of assistants"</span></div>
+            </div>
+            {(!line.is_empty()).then(|| view! {
+                <div class="pt2-box"><h5>"12 months" <span>"Google searches"</span></h5>
+                    <svg viewBox="0 0 300 60" preserveAspectRatio="none"><polyline points=line fill="none" stroke=if t.is_some_and(|t| t >= 20) { "var(--accent)" } else { "var(--ink)" } stroke-width="2" vector-effect="non-scaling-stroke"/></svg>
+                </div>
+            })}
+            {(!same.is_empty() || !longer.is_empty()).then(|| view! {
+                <div class="pt2-box">
+                    {(!same.is_empty()).then(|| view! { <h5>"Same words, other order"</h5><div class="pt2-rel">{same.iter().map(|o| view! { <span>{o.text.clone()}<em>{o.search_volume.map(format_volume).unwrap_or_default()}</em></span> }).collect_view()}</div> })}
+                    {(!longer.is_empty()).then(|| view! { <h5>"Longer versions"</h5><div class="pt2-rel">{longer.iter().map(|o| view! { <span>{o.text.clone()}<em>{o.search_volume.map(format_volume).unwrap_or_default()}</em></span> }).collect_view()}</div> })}
+                </div>
+            })}
+            <div class="pt2-acts">
+                <a class="bf-btn" href=google target="_blank" rel="noreferrer">"See it on Google ›"</a>
+            </div>
+        </aside>
     }
 }
 
@@ -3891,7 +4527,7 @@ fn BriefBar(id: String, market: String) -> impl IntoView {
                 </button>
             </ActionForm>
             {move || action.value().get().and_then(|r| r.err()).map(|e| view! {
-                <p class="error">{e.to_string()}</p>
+                <p class="error">{plain_error(&e)}</p>
             })}
         </div>
     }
@@ -4039,185 +4675,6 @@ fn ProjectSwitcher() -> impl IntoView {
     }
 }
 
-/// All projects as cards: create one, or step into one.
-#[component]
-fn ProjectsPage() -> impl IntoView {
-    let create = ServerAction::<CreateProject>::new();
-    let open = ServerAction::<SwitchProject>::new();
-    let cards = Resource::new(|| (), |_| project_cards());
-    view! {
-        <div class="projects-page">
-            <header class="projects-head">
-                <div class="projects-topbar">
-                    <a class="landing-brand" href="/"><span aria-hidden="true">"🦀"</span>" answer the crab"</a>
-                    <nav class="projects-topnav">
-                        <a href="/">"Home page"</a>
-                        <SignOutLink/>
-                    </nav>
-                </div>
-                <h1>"Your projects"</h1>
-                <p class="meta">"Each project keeps its own searches, briefs, drafts, domain and API tokens."</p>
-            </header>
-            <ActionForm action=create attr:class="project-new">
-                <input type="text" name="name" class="domain-input" placeholder="Project name, e.g. client" required maxlength="80" aria-label="Project name"/>
-                <input type="text" name="domain" class="domain-input project-new-site" placeholder="Site, e.g. kawa.pl (optional)" autocomplete="off" aria-label="Site domain (optional)"/>
-                <button type="submit" class="brief-submit">"Create and open"</button>
-            </ActionForm>
-            {move || create.value().get().and_then(|r| r.err()).map(|e| view! { <p class="error">{e.to_string()}</p> })}
-            <Suspense fallback=|| view! { <p class="meta">"Loading…"</p> }>
-                {move || cards.get().map(|r| match r {
-                    Err(e) => view! { <p class="error">{e.to_string()}</p> }.into_any(),
-                    Ok(ps) => view! {
-                        <ul class="project-grid">
-                            {ps.into_iter().map(|p| {
-                                let id = p.id.clone();
-                                view! {
-                                    <li class="project-card" class:is-current=p.current>
-                                        <div class="project-card-top">
-                                            <h2>{p.name.clone()}</h2>
-                                            {p.current.then(|| view! { <span class="badge">"open now"</span> })}
-                                        </div>
-                                        {p.domain.clone().map(|d| view! {
-                                            <p class="project-site"><span class="mysite-dot"></span>{d}</p>
-                                        })}
-                                        <p class="project-stats">
-                                            <span><b>{p.searches}</b>" searches"</span>
-                                            <span><b>{p.briefs}</b>" briefs"</span>
-                                            <span><b>{p.drafts}</b>" drafts"</span>
-                                        </p>
-                                        <p class="meta">
-                                            {p.role.clone()}
-                                            {p.last_activity.clone().map(|d| format!(" · last activity {d}"))}
-                                        </p>
-                                        <ActionForm action=open>
-                                            <input type="hidden" name="id" value=id/>
-                                            <button type="submit" class="brief-submit">"Open project"</button>
-                                        </ActionForm>
-                                    </li>
-                                }
-                            }).collect_view()}
-                        </ul>
-                    }.into_any(),
-                })}
-            </Suspense>
-        </div>
-    }
-}
-
-/// Settings of the active project: its name and API tokens.
-#[component]
-fn SettingsPage() -> impl IntoView {
-    let rename = ServerAction::<RenameProject>::new();
-    let mint = ServerAction::<CreateToken>::new();
-    let revoke = ServerAction::<RevokeToken>::new();
-    let projects = Resource::new(move || rename.version().get(), |_| list_projects());
-    let tokens = Resource::new(
-        move || (mint.version().get(), revoke.version().get()),
-        |_| list_tokens(),
-    );
-    let current = move || {
-        projects
-            .get()
-            .and_then(|r| r.ok())
-            .and_then(|ps| ps.into_iter().find(|p| p.current))
-    };
-    view! {
-        <div class="settings-page">
-            <header class="settings-head">
-                <h1>"Settings"</h1>
-                <p class="meta">
-                    "For the project you have open. "
-                    <a href="/projects">"Switch or create projects"</a>
-                </p>
-            </header>
-
-            <section class="settings-card">
-                <div class="settings-card-head">
-                    <h2>"Project"</h2>
-                    <Suspense fallback=|| ()>
-                        {move || current().map(|p| view! { <span class="settings-chip">{p.role}</span> })}
-                    </Suspense>
-                </div>
-                <ActionForm action=rename attr:class="settings-row">
-                    <label class="settings-field">
-                        <span>"Name"</span>
-                        <Suspense fallback=|| view! { <input type="text" name="name" required/> }>
-                            {move || {
-                                let name = current().map(|p| p.name).unwrap_or_default();
-                                view! { <input type="text" name="name" value=name required maxlength="80"/> }
-                            }}
-                        </Suspense>
-                    </label>
-                    <button type="submit" class="settings-btn">"Save"</button>
-                </ActionForm>
-                {move || rename.value().get().and_then(|r| r.err()).map(|e| view! { <p class="error">{e.to_string()}</p> })}
-            </section>
-
-            <section class="settings-card">
-                <div class="settings-card-head">
-                    <h2>"API tokens"</h2>
-                    <a class="settings-aside" href="/v1/openapi.yaml">"API reference"</a>
-                </div>
-                <p class="settings-hint">
-                    "Send as " <code>"Authorization: Bearer atp_…"</code>
-                    ". A token works only in this project."
-                </p>
-                <ActionForm action=mint attr:class="settings-row">
-                    <label class="settings-field">
-                        <span>"New token"</span>
-                        <input type="text" name="name" placeholder="e.g. marketing app" required/>
-                    </label>
-                    <button type="submit" class="settings-btn primary">"Create token"</button>
-                </ActionForm>
-                {move || mint.value().get().map(|r| match r {
-                    Ok(t) => view! {
-                        <div class="token-secret">
-                            <p><strong>"Copy this token now. It will not be shown again."</strong></p>
-                            <code class="token-value">{t.secret}</code>
-                        </div>
-                    }.into_any(),
-                    Err(e) => view! { <p class="error">{e.to_string()}</p> }.into_any(),
-                })}
-                <Suspense fallback=|| ()>
-                    {move || tokens.get().map(|r| match r {
-                        Err(e) => view! { <p class="settings-hint">{e.to_string()}</p> }.into_any(),
-                        Ok(ts) if ts.is_empty() => view! { <p class="settings-empty">"No tokens yet."</p> }.into_any(),
-                        Ok(ts) => view! {
-                            <ul class="token-list">
-                                {ts.into_iter().map(|t| {
-                                    let id = t.id.clone();
-                                    let used = t.last_used_at.clone()
-                                        .map(|u| format!("used {}", &u[..10.min(u.len())]))
-                                        .unwrap_or_else(|| "never used".into());
-                                    view! {
-                                        <li class:is-revoked=t.revoked>
-                                            <div class="token-main">
-                                                <strong>{t.name.clone()}</strong>
-                                                <code>{format!("{}…", t.prefix)}</code>
-                                            </div>
-                                            <span class="token-used">{used}</span>
-                                            {if t.revoked {
-                                                view! { <span class="settings-chip">"revoked"</span> }.into_any()
-                                            } else {
-                                                view! {
-                                                    <ActionForm action=revoke>
-                                                        <input type="hidden" name="id" value=id/>
-                                                        <button type="submit" class="settings-btn danger">"Revoke"</button>
-                                                    </ActionForm>
-                                                }.into_any()
-                                            }}
-                                        </li>
-                                    }
-                                }).collect_view()}
-                            </ul>
-                        }.into_any(),
-                    })}
-                </Suspense>
-            </section>
-        </div>
-    }
-}
-
 /// Sign-in through Clerk's hosted component. Only reachable when
 /// AUTH_MODE=clerk; with auth off, everyone is the local user.
 #[component]
@@ -4225,7 +4682,7 @@ fn SignInPage() -> impl IntoView {
     let info = Resource::new(|| (), |_| auth_info());
     view! {
         <section class="signin-card">
-            <a class="landing-brand" href="/"><span aria-hidden="true">"🦀"</span>" answer the crab"</a>
+            <a class="landing-brand" href="/">"monoask"<i class="wm-dot">"."</i></a>
             <h1>"Sign in"</h1>
             <Suspense fallback=|| ()>
                 {move || info.get().and_then(|r| r.ok()).map(|i| match (i.clerk, i.publishable_key) {
@@ -4278,7 +4735,7 @@ fn SignOutPage() -> impl IntoView {
     let info = Resource::new(|| (), |_| auth_info());
     view! {
         <section class="signin-card">
-            <a class="landing-brand" href="/"><span aria-hidden="true">"🦀"</span>" answer the crab"</a>
+            <a class="landing-brand" href="/">"monoask"<i class="wm-dot">"."</i></a>
             <h1>"Signing out…"</h1>
             <p class="meta"><a href="/">"Go to the home page"</a></p>
             <Suspense fallback=|| ()>
@@ -4372,9 +4829,8 @@ fn mention_line(n: i32) -> String {
 /// The alternative, writing again from the brief, throws away everything
 /// that was fine. An instruction plus the previous text lets the model edit.
 #[component]
-fn ReviseForm(draft_id: String) -> impl IntoView {
+fn ReviseForm(draft_id: String, open: RwSignal<bool>) -> impl IntoView {
     let action = ServerAction::<ReviseDraft>::new();
-    let open = RwSignal::new(false);
     view! {
         <div class="revise">
             {move || if open.get() {
@@ -4402,73 +4858,255 @@ fn ReviseForm(draft_id: String) -> impl IntoView {
                     </ActionForm>
                 }.into_any()
             } else {
-                view! {
-                    <button class="research" on:click=move |_| open.set(true)>"Revise"</button>
-                }.into_any()
+                ().into_any()
             }}
         </div>
     }
 }
 
-/// On-demand check of a draft's figures against the pages that rank.
-///
-/// A button rather than automatic, because the scan reads ~130k characters
-/// and most drafts are looked at more often than they are published.
+/// One doubt from the fact check and what became of it.
+#[derive(Clone, Debug, PartialEq)]
+struct ClaimSt {
+    /// as it reads in the text now
+    text: String,
+    /// as the check found it
+    was: String,
+    /// 0 open, 1 searching, 2 searched, 3 resolved
+    st: u8,
+    fix: Option<ClaimFix>,
+    err: Option<String>,
+}
+
+/// The sentence of `text` that holds `claim`, for the web search's context.
+fn sentence_of(text: &str, claim: &str) -> String {
+    let Some(at) = text.find(claim) else { return claim.to_string() };
+    let start = text[..at].rfind(['.', '\n', '!', '?']).map(|i| i + 1).unwrap_or(0);
+    let end = text[at..].find(['.', '\n', '!', '?']).map(|i| at + i + 1).unwrap_or(text.len());
+    text[start..end].trim().to_string()
+}
+
+/// The article as an article, its doubtful claims marked in place, and a
+/// list of them beside it. A mark opens a card: search the web, replace the
+/// claim in the text, or keep it. Resolved marks turn grey.
 #[component]
-fn FactCheck(draft_id: String) -> impl IntoView {
-    let action = ServerAction::<CheckDraft>::new();
-    let show_all = RwSignal::new(false);
+fn DraftFacts(text: RwSignal<Option<String>>, claims: RwSignal<Vec<ClaimSt>>, dirty: RwSignal<bool>, no_sources: RwSignal<bool>, draft_id: String) -> impl IntoView {
+    let draft_id = StoredValue::new(draft_id);
+    let pop = RwSignal::new(None::<(usize, f64, f64)>);
+    let root = NodeRef::<leptos::html::Div>::new();
+    // comments load in the browser after the page is up, so the server and
+    // the browser render the same thing first
+    let ctick = RwSignal::new(0u32);
+    let comments = RwSignal::new(Vec::<editor::Comment>::new());
+    Effect::new(move |_| {
+        ctick.get();
+        let id = draft_id.get_value();
+        leptos::task::spawn_local(async move {
+            if let Ok(c) = editor::list_comments(id).await {
+                comments.set(c);
+            }
+        });
+    });
+    let html = Memo::new(move |_| {
+        let md = text.get().unwrap_or_default();
+        let mut h = crate::markdown::to_html(&md);
+        let esc = |t: &str| t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        claims.with(|cs| {
+            for (i, c) in cs.iter().enumerate() {
+                let needle = esc(&c.text);
+                if needle.is_empty() { continue; }
+                // the first occurrence outside an earlier mark
+                let mut from = 0;
+                while let Some(off) = h[from..].find(&needle) {
+                    let at = from + off;
+                    let opened = h[..at].matches("<mark").count();
+                    let closed = h[..at].matches("</mark>").count();
+                    // whole words only: "0" must not light up inside "2024"
+                    let before = h[..at].chars().next_back().is_some_and(|c| c.is_alphanumeric());
+                    let after = h[at + needle.len()..].chars().next().is_some_and(|c| c.is_alphanumeric());
+                    let inside_tag = h[..at].rfind('<') > h[..at].rfind('>');
+                    if opened == closed && !before && !after && !inside_tag {
+                        let st = if c.st == 3 { "ok" } else { "open" };
+                        h.replace_range(at..at + needle.len(), &format!("<mark class=\"dv-m\" data-i=\"{i}\" data-st=\"{st}\">{needle}</mark>"));
+                        break;
+                    }
+                    from = at + needle.len();
+                }
+            }
+        });
+        // comments: the quoted passage, outlined in grey
+        for c in comments.get().iter().filter(|c| !c.resolved) {
+            let needle = esc(&c.quote);
+            if needle.chars().count() < 3 { continue; }
+            if let Some(at) = h.find(&needle) {
+                let opened = h[..at].matches("<mark").count();
+                let closed = h[..at].matches("</mark>").count();
+                let inside_tag = h[..at].rfind('<') > h[..at].rfind('>');
+                if opened == closed && !inside_tag {
+                    h.replace_range(at..at + needle.len(), &format!("<mark class=\"dv-c\" title=\"{}: {}\">{needle}</mark>", esc(&c.author).replace('"', "&quot;"), esc(&c.body).replace('"', "&quot;")));
+                }
+            }
+        }
+        h
+    });
+    let open_at = move |i: usize| {
+        #[cfg(feature = "hydrate")]
+        {
+            use wasm_bindgen::JsCast;
+            let Some(r) = root.get() else { return };
+            let Ok(Some(m)) = r.query_selector(&format!("mark[data-i=\"{i}\"]")) else { pop.set(Some((i, 16.0, 16.0))); return };
+            if let Some(el) = m.dyn_ref::<web_sys::HtmlElement>() {
+                let (a, b) = (el.get_bounding_client_rect(), r.get_bounding_client_rect());
+                let x = (a.left() - b.left()).min(b.width() - 380.0).max(0.0);
+                pop.set(Some((i, x, a.bottom() - b.top() + 8.0)));
+                el.scroll_into_view_with_bool(false);
+            }
+        }
+        #[cfg(not(feature = "hydrate"))]
+        let _ = (i, root);
+    };
+    let search = move |i: usize| {
+        let Some(c) = claims.with(|cs| cs.get(i).cloned()) else { return };
+        let sentence = sentence_of(&text.get_untracked().unwrap_or_default(), &c.text);
+        claims.update(|cs| if let Some(x) = cs.get_mut(i) { x.st = 1; x.err = None; });
+        let id = draft_id.get_value();
+        leptos::task::spawn_local(async move {
+            let r = search_claim(id, c.text.clone(), sentence).await;
+            claims.update(|cs| if let Some(x) = cs.get_mut(i) {
+                match r { Ok(f) => { x.fix = Some(f); x.st = 2; } Err(e) => { x.err = Some(plain_error(&e)); x.st = 0; } }
+            });
+        });
+    };
+    let replace = move |i: usize| {
+        let Some(c) = claims.with(|cs| cs.get(i).cloned()) else { return };
+        let Some(new) = c.fix.as_ref().and_then(|f| f.replacement.clone()) else { return };
+        text.update(|t| if let Some(t) = t { if let Some(at) = t.find(&c.text) { t.replace_range(at..at + c.text.len(), &new); } });
+        claims.update(|cs| if let Some(x) = cs.get_mut(i) { x.text = new.clone(); x.st = 3; });
+        dirty.set(true);
+        pop.set(None);
+    };
+    let keep = move |i: usize| { claims.update(|cs| if let Some(x) = cs.get_mut(i) { x.st = 3; }); pop.set(None); };
+    let reopen = move |i: usize| { claims.update(|cs| if let Some(x) = cs.get_mut(i) { x.st = 0; x.fix = None; }); pop.set(None); };
+    let n_open = move || claims.with(|cs| cs.iter().filter(|c| c.st != 3).count());
+    let open_comments = move || comments.get();
+    let has = move || claims.with(|cs| !cs.is_empty()) || !open_comments().is_empty();
 
     view! {
-        <div class="factcheck">
-            <ActionForm action=action>
-                <input type="hidden" name="draft_id" value=draft_id/>
-                <button type="submit" class="check-btn" disabled=move || action.pending().get()
-                        title="Look for every figure and attribution in the pages that rank">
-                    {move || if action.pending().get() { "Checking..." } else { "Check facts" }}
-                </button>
-            </ActionForm>
-            {move || action.value().get().and_then(|r| r.err()).map(|e| view! {
-                <p class="error">{e.to_string()}</p>
-            })}
-            {move || action.value().get().and_then(|r| r.ok()).map(|c| {
-                if c.sources == 0 {
-                    return view! {
-                        <p class="hint">
-                            "No competitor text stored for this brief. Research it again \
-                             and the check will have something to compare against."
-                        </p>
-                    }.into_any();
-                }
-                let share = c.backed.saturating_mul(100).checked_div(c.total).unwrap_or(0);
-                let n_un = c.unbacked.len();
-                view! {
-                    <p class="fact-summary">
-                        <b>{format!("{}/{}", c.backed, c.total)}</b>
-                        {format!(" claims found in the {} sources ({share}%). ", c.sources)}
-                        {(n_un > 0).then(|| format!(
-                            "{n_un} to verify before publishing:"
-                        ))}
-                    </p>
-                    {(n_un > 0).then(|| view! {
-                        <ul class="unbacked">
-                            {c.unbacked.iter().enumerate().map(|(i, u)| {
-                                let cls = if u.kind == "attribution" { "claim attr" } else { "claim" };
-                                view! {
-                                    <li class=cls class:hidden-item=move || { i >= 10 && !show_all.get() }>
-                                        {u.text.clone()}
-                                    </li>
-                                }
-                            }).collect_view()}
-                        </ul>
-                        {(n_un > 10).then(|| view! {
-                            <button class="expand" on:click=move |_| show_all.update(|s| *s = !*s)>
-                                {move || if show_all.get() { "Show fewer".to_string() }
-                                         else { format!("+{} more", n_un - 10) }}
-                            </button>
-                        })}
+        <div class="dv" data-rail=move || has().then_some("")>
+            <div class="dv-art" node_ref=root>
+                <div class="dv-text" inner_html=move || html.get()
+                    on:click=move |ev| {
+                        #[cfg(feature = "hydrate")]
+                        {
+                            use wasm_bindgen::JsCast;
+                            if let Some(m) = ev.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()).and_then(|e| e.closest("mark[data-i]").ok().flatten()) {
+                                if let Some(i) = m.get_attribute("data-i").and_then(|v| v.parse::<usize>().ok()) { open_at(i); }
+                            }
+                        }
+                        #[cfg(not(feature = "hydrate"))]
+                        let _ = ev;
+                    }></div>
+                {move || pop.get().and_then(|(i, x, y)| claims.with(|cs| cs.get(i).cloned()).map(|c| {
+                    let f = c.fix.clone();
+                    view! {
+                        <div class="dv-pop" style=format!("left:{x:.0}px;top:{y:.0}px")>
+                            <div class="dv-pop__h">
+                                <b data-st=c.st>{match (c.st, f.as_ref().map(|f| f.verdict.as_str())) {
+                                    (3, _) => "Resolved",
+                                    (2, Some("correct")) => "The web agrees",
+                                    (2, Some("wrong")) => "The web says otherwise",
+                                    (2, _) => "Nothing certain found",
+                                    (1, _) => "Searching the web…",
+                                    _ if no_sources.get_untracked() => "Not checked: no sources stored",
+                                    _ => "Not found in the sources",
+                                }}</b>
+                                <button type="button" class="dv-x" aria-label="Close" on:click=move |_| pop.set(None)>"×"</button>
+                            </div>
+                            <p class="dv-pop__q">{c.text.clone()}</p>
+                            {(c.st == 0).then(|| view! { <p class="bf-k">{if no_sources.get_untracked() { "No ranking page was stored to compare it with. Check it before publishing." } else { "The pages that rank don't state it. Check it before publishing." }}</p> })}
+                            {c.err.clone().map(|e| view! { <p class="error">{e}</p> })}
+                            {f.clone().filter(|_| c.st == 2).map(|f| view! {
+                                <div class="dv-found">
+                                    {f.replacement.clone().map(|r| view! { <b>{r}</b> })}
+                                    <span>{f.note.clone()}</span>
+                                    {f.source.clone().map(|u| view! { <a href=u.clone() target="_blank" rel="noreferrer">{crate::aeo::normalise_domain(&u)}" ›"</a> })}
+                                </div>
+                            })}
+                            <div class="dv-acts">
+                                {match c.st {
+                                    0 => view! {
+                                        <button type="button" class="bf-btn bf-btn--primary" on:click=move |_| search(i)>"Search the web · $0.01"</button>
+                                        <button type="button" class="bf-btn" on:click=move |_| keep(i)>"Keep, it's right"</button>
+                                    }.into_any(),
+                                    1 => view! { <span class="bf-k">"Asking Perplexity…"</span> }.into_any(),
+                                    2 => {
+                                        let can = f.as_ref().is_some_and(|f| f.replacement.is_some());
+                                        view! {
+                                            {can.then(|| view! { <button type="button" class="bf-btn bf-btn--primary" on:click=move |_| replace(i)>"Replace in the text"</button> })}
+                                            <button type="button" class="bf-btn" on:click=move |_| keep(i)>{if can { "Keep mine" } else { "Keep it" }}</button>
+                                        }.into_any()
+                                    }
+                                    _ => view! { <button type="button" class="bf-btn" on:click=move |_| reopen(i)>"Mark again"</button> }.into_any(),
+                                }}
+                            </div>
+                        </div>
+                    }
+                }))}
+            </div>
+            {move || has().then(|| view! {
+                <aside class="dv-rail">
+                    {move || claims.with(|c| !c.is_empty()).then(|| view! {
+                        <h4>"To check before publishing"</h4>
+                        <span class="bf-k">{move || if no_sources.get() { format!("{} open of {} unchecked: no sources stored", n_open(), claims.with(|c| c.len())) } else { format!("{} open of {} not found in the sources", n_open(), claims.with(|c| c.len())) }}</span>
                     })}
-                }.into_any()
+                    <ul>
+                        {move || claims.get().into_iter().enumerate().map(|(i, c)| view! {
+                            <li data-st=c.st on:click=move |_| open_at(i)>
+                                <i></i>
+                                <span>{c.text.clone()}<em>{match c.st { 3 if c.text != c.was => "replaced".to_string(), 3 => "kept".into(), 2 => "searched · decide".into(), 1 => "searching…".into(), _ if no_sources.get_untracked() => "unchecked".into(), _ => "not found in the sources".into() }}</em></span>
+                            </li>
+                        }).collect_view()}
+                    </ul>
+                    {move || {
+                        let fixes: Vec<usize> = claims.with(|cs| cs.iter().enumerate()
+                            .filter(|(_, c)| c.st == 2 && c.fix.as_ref().is_some_and(|f| f.replacement.is_some()))
+                            .map(|(i, _)| i).collect());
+                        (!fixes.is_empty()).then(|| {
+                            let n = fixes.len();
+                            view! {
+                                <button type="button" class="bf-btn bf-btn--primary dv-all"
+                                    on:click=move |_| { for i in fixes.clone() { replace(i); } }>
+                                    {format!("Replace all {n} the web corrected")}
+                                </button>
+                            }
+                        })
+                    }}
+                    {move || {
+                        let cs = open_comments();
+                        (!cs.is_empty()).then(|| view! {
+                            <h4 class="dv-ch">"Comments"</h4>
+                            <ul class="dv-cm">
+                                {cs.into_iter().map(|c| {
+                                    let (id, done) = (c.id.clone(), c.resolved);
+                                    view! {
+                                        <li data-done=done.then_some("")>
+                                            <q>{c.quote.chars().take(90).collect::<String>()}</q>
+                                            <p>{c.body.clone()}</p>
+                                            <span class="bf-k">{format!("{} · {}", c.author, c.age)}</span>
+                                            <button type="button" class="bf-btn" on:click=move |_| {
+                                                let id = id.clone();
+                                                leptos::task::spawn_local(async move { let _ = editor::resolve_comment(id, !done).await; ctick.update(|t| *t += 1); });
+                                            }>{if done { "Reopen" } else { "Resolve" }}</button>
+                                        </li>
+                                    }
+                                }).collect_view()}
+                            </ul>
+                        })
+                    }}
+                    <button type="button" class="bf-btn dv-all" disabled=move || n_open() == 0
+                        on:click=move |_| { let ids: Vec<usize> = claims.with(|cs| cs.iter().enumerate().filter(|(_, c)| c.st == 0).map(|(i, _)| i).collect()); for i in ids { search(i); } }>
+                        {move || { let n = claims.with(|cs| cs.iter().filter(|c| c.st == 0).count()); format!("Search all {n} on the web · ${:.2}", n as f64 * 0.0065) }}
+                    </button>
+                </aside>
             })}
         </div>
     }
@@ -4493,8 +5131,20 @@ fn DraftView(draft: Draft, open: bool) -> impl IntoView {
     // this so it stays true while typing.
     let text = RwSignal::new(draft.content.clone());
     let editing = RwSignal::new(false);
+    let revising = RwSignal::new(false);
     let save = ServerAction::<SaveDraft>::new();
     let draft_id = StoredValue::new(draft.id.clone());
+    // the fact check, and what the reader has done with each doubt
+    let check = ServerAction::<CheckDraft>::new();
+    let claims = RwSignal::new(Vec::<ClaimSt>::new());
+    let dirty = RwSignal::new(false);
+    let no_sources = RwSignal::new(false);
+    Effect::new(move |_| {
+        if let Some(Ok(c)) = check.value().get() {
+            no_sources.set(c.sources == 0);
+            claims.set(c.unbacked.iter().map(|u| ClaimSt { text: u.text.clone(), was: u.text.clone(), st: 0, fix: None, err: None }).collect());
+        }
+    });
     // The model name is only known once the job picks the draft up.
     let model = if draft.model.is_empty() {
         "queued".to_string()
@@ -4508,6 +5158,19 @@ fn DraftView(draft: Draft, open: bool) -> impl IntoView {
                 <span class="kind">{label}</span>
                 <span class=format!("badge badge-{}", draft.status)>{draft.status.clone()}</span>
                 <span class="count">{model}</span>
+                <span class="dh-acts">
+                {(draft.status == "done" && open).then(|| view! {
+                    <button type="button" class="csv" data-on=move || editing.get().then_some("") on:click=move |_| editing.update(|e| *e = !*e)>
+                        {move || if editing.get() { "Close editor" } else { "Edit" }}
+                    </button>
+                    <button type="button" class="csv" data-on=move || revising.get().then_some("") on:click=move |_| revising.update(|r| *r = !*r)>"Revise with AI"</button>
+                    <button type="button" class="csv" disabled=move || check.pending().get()
+                        title="Look for every figure and attribution in the pages that rank"
+                        on:click=move |_| { check.dispatch(CheckDraft { draft_id: draft_id.get_value() }); }>
+                        {move || if check.pending().get() { "Checking…" } else if check.value().get().is_some() { "Check again" } else { "Check facts" }}
+                    </button>
+                    <span class="dh-sep"></span>
+                })}
                 {(draft.status == "done").then(|| view! {
                     <a class="csv" href=href download>"Download"</a>
                 })}
@@ -4522,6 +5185,7 @@ fn DraftView(draft: Draft, open: bool) -> impl IntoView {
                         "Schema"
                     </a>
                 })}
+                </span>
             </div>
             {draft.error.clone().map(|e| view! { <p class="error">{e}</p> })}
             {draft.instruction.clone().map(|i| view! {
@@ -4529,7 +5193,7 @@ fn DraftView(draft: Draft, open: bool) -> impl IntoView {
                     <span class="kind">"Revised:"</span>" "{i}
                 </p>
             })}
-            {(draft.status == "done").then(|| view! { <ReviseForm draft_id=draft.id.clone()/> })}
+            {(draft.status == "done").then(|| view! { <ReviseForm draft_id=draft.id.clone() open=revising/> })}
             // What an answer engine can do with this text. Reported as counts
             // rather than a score: a score invites writing for the number, which
             // is the keyword-density mistake in a new costume.
@@ -4543,24 +5207,27 @@ fn DraftView(draft: Draft, open: bool) -> impl IntoView {
                 let e = crate::aeo::evidence(&c);
                 let q = crate::aeo::quotability(&c);
                 let weak: Vec<_> = q.weak().into_iter().cloned().collect();
+                let sourced = e.attributions + e.quotations;
                 view! {
-                    <div class="aeo-check">
-                        <span class="metric">
-                            <b>{q.standalone()}</b>"/"{q.total()}" sections open with the answer"
-                        </span>
-                        <span class="metric">
-                            <b>{e.number_share()}"%"</b>" of sentences carry a figure"
-                        </span>
-                        <span class=if e.attributions + e.quotations == 0 { "metric warn" } else { "metric" }>
-                            <b>{e.attributions + e.quotations}</b>" sourced or quoted claims"
-                        </span>
+                    <div class="aeo-check dq">
+                        <div class="dq-n">
+                            <div><b>{format!("{}/{}", q.standalone(), q.total())}</b><span>"sections open with the answer"</span></div>
+                            <div><b>{format!("{}%", e.number_share())}</b><span>"sentences carry a figure"</span></div>
+                            <div><b data-warn=(sourced == 0).then_some("")>{sourced}</b><span>"sourced or quoted claims"</span></div>
+                        </div>
                         {e.needs_attribution().then(|| view! {
-                            <p class="hint">
-                                "Nothing here is attributed. Named sources and direct quotes are \
-                                 the two changes with the largest measured effect on being cited."
-                            </p>
+                            <p class="dq-hint">"Nothing here is attributed. Named sources and direct quotes are the two changes with the largest measured effect on being cited."</p>
                         })}
-                        <FactCheck draft_id=draft.id.clone()/>
+                        {move || check.value().get().and_then(|r| r.err()).map(|e| view! { <p class="error">{plain_error(&e)}</p> })}
+                        {move || check.value().get().and_then(|r| r.ok()).map(|c| view! {
+                            <p class="dq-hint" data-on="">{match (c.sources, c.total, c.unbacked.len()) {
+                                (_, 0, _) => "No figures or attributed claims in this draft, so there is nothing to check.".to_string(),
+                                (0, _, 1) => "No ranking page's text was stored for this brief, so nothing could be compared: the one claim with a figure is unchecked. Search it on the web from the list beside the article.".to_string(),
+                                (0, _, n) => format!("No ranking page's text was stored for this brief, so nothing could be compared: all {n} claims with a figure are unchecked. Search them on the web from the list beside the article."),
+                                (_, t, 0) => format!("All {t} claims were found in the {} pages that rank.", c.sources),
+                                (_, t, n) => format!("{} of {t} claims found in the {} pages that rank. The other {n} are marked in the text.", c.backed, c.sources),
+                            }}</p>
+                        })}
                         {(!weak.is_empty()).then(|| view! {
                             <ul class="weak-list">
                                 {weak.into_iter().take(5).map(|w| view! {
@@ -4577,11 +5244,37 @@ fn DraftView(draft: Draft, open: bool) -> impl IntoView {
             // A full article takes a minute or two on a real model (measured at
             // 98s for ~11k characters), so an empty box would read as a broken
             // page. Say what is happening and give an honest duration.
-            {working.then(|| view! {
-                <p class="draft-waiting">
-                    <span class="spinner"></span>
-                    {waiting}
-                </p>
+            {working.then(|| {
+                // the model reports nothing while it writes, so progress is
+                // time against the measured duration: ~100 s for an article,
+                // ~30 s for a FAQ; it slows near the end rather than lying
+                let expected = if is_faq { 35.0 } else { 100.0 };
+                let queued = draft.status == "pending";
+                let base = draft.elapsed.unwrap_or(0) as f64;
+                let secs = RwSignal::new(base);
+                #[cfg(feature = "hydrate")]
+                if !queued {
+                    if let Ok(h) = leptos::leptos_dom::helpers::set_interval_with_handle(move || secs.update(|s| *s += 1.0), std::time::Duration::from_secs(1)) {
+                        on_cleanup(move || h.clear());
+                    }
+                }
+                let pct = move || if queued { 0.0 } else { 96.0 * (1.0 - (-secs.get() / (expected * 0.55)).exp()) + 2.0 };
+                let stage = move || {
+                    let p = pct();
+                    if queued { "Waiting for the writer" }
+                    else if p < 12.0 { "Reading the brief" }
+                    else if p < 80.0 { if is_faq { "Answering the questions" } else { "Writing the sections" } }
+                    else { "Finishing and checking" }
+                };
+                view! {
+                    <div class="dp" data-wait=queued.then_some("")>
+                        <div class="dp-t">
+                            <span><b>{stage}</b><em>{waiting}</em></span>
+                            <span class="dp-n">{move || if queued { "queued".to_string() } else { format!("{:.0}% · {}s", pct(), secs.get() as i64) }}</span>
+                        </div>
+                        <div class="dp-bar"><i style=move || format!("width:{:.1}%", pct())></i></div>
+                    </div>
+                }
             })}
             // Older drafts collapse to a summary line: they are kept for
             // comparison, not for re-reading, and expanding them all pushed the
@@ -4592,39 +5285,20 @@ fn DraftView(draft: Draft, open: bool) -> impl IntoView {
                     view! {
                         {move || if editing.get() {
                             view! {
-                                <textarea class="draft-editor"
-                                          prop:value=move || text.get().unwrap_or_default()
-                                          on:input=move |ev| text.set(Some(event_target_value(&ev)))
-                                          rows="24" spellcheck="true"></textarea>
-                                <div class="revise-actions">
-                                    <button class="brief-submit"
-                                            disabled=move || save.pending().get()
-                                            on:click=move |_| {
-                                                save.dispatch(SaveDraft {
-                                                    draft_id: draft_id.get_value(),
-                                                    content: text.get().unwrap_or_default(),
-                                                });
-                                            }>
-                                        {move || if save.pending().get() { "Saving..." } else { "Save as new version" }}
-                                    </button>
-                                    <button class="research" on:click=move |_| editing.set(false)>"Done"</button>
-                                    <span class="hint">
-                                        "Saving keeps the original and adds an edited version above it."
-                                    </span>
-                                </div>
-                                {move || save.value().get().and_then(|r| r.err()).map(|e| view! {
-                                    <p class="error">{e.to_string()}</p>
-                                })}
-                                {move || save.value().get().and_then(|r| r.ok()).map(|_| view! {
-                                    <p class="hint">"Saved."</p>
-                                })}
+                                <editor::DraftEditor text draft_id=draft_id.get_value() on_close=Callback::new(move |_saved: bool| editing.set(false))/>
                             }.into_any()
                         } else {
                             view! {
-                                <pre class="draft-body">{move || text.get().unwrap_or_default()}</pre>
-                                <button class="research edit-btn" on:click=move |_| editing.set(true)>
-                                    "Edit"
-                                </button>
+                                <DraftFacts text claims dirty no_sources draft_id=draft_id.get_value()/>
+                                <div class="dv-edit">
+                                    {move || dirty.get().then(|| view! {
+                                        <button class="bf-btn bf-btn--primary" disabled=move || save.pending().get()
+                                            on:click=move |_| { save.dispatch(SaveDraft { draft_id: draft_id.get_value(), content: text.get().unwrap_or_default() }); }>
+                                            {move || if save.pending().get() { "Saving…" } else { "Save corrections as a new version" }}
+                                        </button>
+                                    })}
+                                    {move || save.value().get().and_then(|r| r.ok()).map(|_| view! { <span class="hint">"Saved as a new version."</span> })}
+                                </div>
                             }.into_any()
                         }}
                     }.into_any()
@@ -4638,224 +5312,6 @@ fn DraftView(draft: Draft, open: bool) -> impl IntoView {
                 }
             })}
         </article>
-    }
-}
-
-/// List of content briefs.
-#[component]
-fn BriefsPage() -> impl IntoView {
-    // Briefs take a while to research, so keep polling until none are running.
-    let tick = RwSignal::new(0u32);
-    let briefs = Resource::new(move || tick.get(), |_| list_briefs());
-    let site = Resource::new(|| (), |_| my_domain());
-    let working = RwSignal::new(true);
-    Effect::new(move |_| {
-        if let Some(Ok(list)) = briefs.get() {
-            working.set(
-                list.iter()
-                    .any(|b| b.status == "pending" || b.status == "running"),
-            );
-        }
-    });
-
-    #[cfg(feature = "hydrate")]
-    {
-        use leptos::leptos_dom::helpers::set_interval_with_handle;
-        use std::time::Duration;
-        if let Ok(handle) = set_interval_with_handle(
-            move || {
-                if working.get_untracked() {
-                    tick.update(|t| *t += 1);
-                }
-            },
-            Duration::from_millis(3000),
-        ) {
-            on_cleanup(move || handle.clear());
-        }
-    }
-
-    view! {
-        <section class="hero">
-            <h1>"Content briefs"</h1>
-            <p class="sub">
-                "What Google already answers, who it cites, and how the pages that rank are structured. \
-                 Pick topics on a research page to create one."
-            </p>
-        </section>
-        // Transition so the list is not rebuilt on every poll.
-        <Transition fallback=move || view! { <p class="empty">"Loading..."</p> }>
-            {move || briefs.get().map(|res| match res {
-                Err(e) => view! { <p class="error">{e.to_string()}</p> }.into_any(),
-                Ok(list) if list.is_empty() => view! {
-                    <p class="empty">"No briefs yet. Open a finished search and pick some topics."</p>
-                }.into_any(),
-                Ok(list) => view! {
-                    <ul class="recent-list">
-                        {list.into_iter().map(|b| {
-                            // Cited-or-not per brief, from data already in
-                            // hand: no extra query, and the whole list reads
-                            // as a scoreboard once a site is set.
-                            let mine = site.get().and_then(|r| r.ok()).unwrap_or_default();
-                            let cited = !mine.is_empty()
-                                && b.ai_sources.iter().any(|d| crate::aeo::normalise_domain(d) == mine);
-                            let has_ai = b.ai_overview.is_some();
-                            view! {
-                                <li>
-                                    <A href=format!("/brief/{}", b.id)>
-                                        <span class="kw">{b.topic.clone()}</span>
-                                        {(!mine.is_empty() && b.status == "done").then(|| view! {
-                                            <span class=if cited { "cite cite-yes" }
-                                                        else if has_ai { "cite cite-no" }
-                                                        else { "cite cite-none" }>
-                                                {if cited { "[cited]" } else if has_ai { "not cited" } else { "no AI answer" }}
-                                            </span>
-                                        })}
-                                        // Done is the normal state; only say something when it is not.
-                                        {(b.status != "done").then(|| view! {
-                                            <span class=format!("badge badge-{}", b.status)>{b.status.clone()}</span>
-                                        })}
-                                        <span class="count">
-                                            {format!("{} / {}", b.country.to_uppercase(), b.language.to_uppercase())}
-                                        </span>
-                                    </A>
-                                </li>
-                            }
-                        }).collect_view()}
-                    </ul>
-                }.into_any(),
-            })}
-        </Transition>
-    }
-}
-
-/// What a competitor ranks for that you do not.
-///
-/// The reverse of the brief's view (phrase -> who ranks): domain -> which
-/// phrases. Answers "where is the competitor winning" across their whole
-/// site, not one topic.
-#[component]
-fn GapPage() -> impl IntoView {
-    let run = ServerAction::<RunKeywordGap>::new();
-    let site = Resource::new(|| (), |_| my_domain());
-    let history = Resource::new(move || run.version().get(), |_| list_gap_runs());
-    let show = RwSignal::new(None::<String>);
-
-    view! {
-        <section class="hero">
-            <h1>"Keyword gap"</h1>
-            <p class="sub">
-                "Phrases a competitor ranks in the top 10 for that your site does not rank for \
-                 at all. Each is a page they have and you lack, with their page linked so \
-                 you can see what to beat."
-            </p>
-        </section>
-
-        <Suspense fallback=|| ()>
-            {move || site.get().and_then(|r| r.ok()).map(|mine| {
-                if mine.is_empty() {
-                    view! {
-                        <p class="empty">"Set your site in the header first; the gap is measured against it."</p>
-                    }.into_any()
-                } else {
-                    view! {
-                        <ActionForm action=run attr:class="gap-form">
-                            <input type="text" name="competitor" class="domain-input"
-                                   placeholder="competitor, e.g. fitomed.pl" autocomplete="off"/>
-                            <select name="market" class="sort-select" aria-label="Market">
-                                {MARKETS.iter().map(|m| view! {
-                                    <option value=format!("{}-{}", m.language, m.country)>{m.label}</option>
-                                }).collect_view()}
-                            </select>
-                            <button type="submit" class="brief-submit" disabled=move || run.pending().get()>
-                                {move || if run.pending().get() { "Comparing..." } else { "Compare" }}
-                            </button>
-                            <span class="hint">{format!("against {mine}")}</span>
-                        </ActionForm>
-                    }.into_any()
-                }
-            })}
-        </Suspense>
-        {move || run.value().get().and_then(|r| r.err()).map(|e| view! {
-            <p class="error">{e.to_string()}</p>
-        })}
-
-        <Transition fallback=|| ()>
-            {move || history.get().and_then(|r| r.ok()).filter(|l| !l.is_empty()).map(|runs| {
-                // The newest run opens by default; older ones are one click.
-                let first = runs.first().map(|r| r.id.clone());
-                view! {
-                    {runs.into_iter().map(|g| {
-                        let id = g.id.clone();
-                        // Stored so two closures can read it; closures are not Copy.
-                        let id_for_open = StoredValue::new(id.clone());
-                        let first_for_open = StoredValue::new(first.clone());
-                        let is_open = move || {
-                            let id = id_for_open.get_value();
-                            show.get().as_deref().map_or(
-                                first_for_open.get_value().as_deref() == Some(id.as_str()),
-                                |s| s == id,
-                            )
-                        };
-                        let n = g.phrases.len();
-                        let sum: i64 = g.phrases.iter().filter_map(|p| p.volume).sum();
-                        view! {
-                            <section class="brief-block gap-run">
-                                <h2>
-                                    {g.competitor.clone()}
-                                    <span class="count">{format!(" vs {} · {} / {}", g.mine, g.country.to_uppercase(), g.language.to_uppercase())}</span>
-                                </h2>
-                                <p class="advice-headline">
-                                    {format!("{} phrases they rank top 10 for and you do not", g.total)}
-                                </p>
-                                <p class="hint">
-                                    {format!("Top {n} shown, {} searches a month between them. {}",
-                                             format_volume(sum), g.created_at)}
-                                    {
-                                        let id = id.clone();
-                                        move || (!is_open()).then(|| {
-                                            let id = id.clone();
-                                            view! {
-                                                " "
-                                                <button class="cluster-toggle" on:click=move |_| show.update(|s| *s = Some(id.clone()))>"show"</button>
-                                            }
-                                        })
-                                    }
-                                </p>
-                                {move || is_open().then(|| view! {
-                                    <table class="intent-table">
-                                        <thead><tr>
-                                            <th>"Phrase"</th><th class="num">"Searches"</th>
-                                            <th class="num">"CPC"</th><th class="num">"Their rank"</th><th>"Their page"</th>
-                                        </tr></thead>
-                                        <tbody>
-                                            {g.phrases.iter().map(|p| {
-                                                let short = p.competitor_url
-                                                    .trim_start_matches("https://").trim_start_matches("http://")
-                                                    .trim_start_matches("www.").to_string();
-                                                view! {
-                                                    <tr>
-                                                        <td>
-                                                            <a href=format!("https://www.google.com/search?q={}", urlencode(&p.keyword))
-                                                               target="_blank" rel="noreferrer">{p.keyword.clone()}</a>
-                                                        </td>
-                                                        <td class="num">{p.volume.map(format_volume).unwrap_or_default()}</td>
-                                                        <td class="num cpc-cell">{p.cpc.filter(|c| *c > 0.0).map(|c| format!("${c:.2}")).unwrap_or_default()}</td>
-                                                        <td class="num">{format!("#{}", p.competitor_rank)}</td>
-                                                        <td class="gap-url">
-                                                            <a href=p.competitor_url.clone() target="_blank" rel="noreferrer">{short}</a>
-                                                        </td>
-                                                    </tr>
-                                                }
-                                            }).collect_view()}
-                                        </tbody>
-                                    </table>
-                                })}
-                            </section>
-                        }
-                    }).collect_view()}
-                }
-            })}
-        </Transition>
     }
 }
 
@@ -4907,42 +5363,93 @@ fn BriefPage() -> impl IntoView {
 /// Hidden unless two or more sources have a finished run for this keyword.
 #[component]
 fn SourceOverlapView(id: String) -> impl IntoView {
+    let sid = StoredValue::new(id.clone());
     let data = Resource::new(move || id.clone(), source_comparison);
 
     view! {
         <Suspense fallback=|| ()>
             {move || data.get().and_then(|r| r.ok()).flatten().map(|o| {
                 let n = o.sources.len();
-                let labels: Vec<&'static str> =
-                    o.sources.iter().map(|s| Source::parse(s).label()).collect();
+                let labels: Vec<&'static str> = o.sources.iter().map(|s| Source::parse(s).label()).collect();
+                let ins = o.insight();
+                let seed = o.keyword.clone();
+                let pct = |a: f64, b: f64| if b > 0.0 { (a / b * 100.0).round() as i64 } else { 0 };
+                let share = pct(ins.shared as f64, ins.phrases as f64);
+                let dshare = pct(ins.shared_demand as f64, ins.demand as f64);
+                let clean = |v: &[Suggestion]| -> Vec<Suggestion> { v.iter().filter(|x| !crate::domain::is_noise(&seed, x)).cloned().collect() };
+                let by_vol = |mut v: Vec<Suggestion>| { v.sort_by_key(|x| std::cmp::Reverse(x.search_volume.unwrap_or(0))); v };
+                let only_of = |k: &str| o.only.iter().find(|x| x.0 == k).map(|x| clean(&x.1)).unwrap_or_default();
+                let has_yt = o.sources.iter().any(|x| x == "youtube");
+                // where each engine leans: which one offers the most phrases of its own
+                let lead = ins.only.iter().max_by_key(|x| x.1).map(|x| (Source::parse(&x.0).label(), x.1));
+                let lead_txt = lead.map(|(l, k)| format!(" {l} adds the most of its own: {k} phrases no other engine suggests.")).unwrap_or_default();
+                let noise_txt = if ins.noise > 0 { format!(" {} letter-by-letter completions without searches are set aside.", ins.noise) } else { String::new() };
+
+                // opportunities, each a short list to tick for briefs
+                let mut opps: Vec<(&'static str, String, Vec<Suggestion>)> = Vec::new();
+                let safe: Vec<Suggestion> = by_vol(clean(&o.shared)).into_iter().take(5).collect();
+                if !safe.is_empty() {
+                    opps.push(("Safe bets", "Wanted on every engine, most searched first. Brief these first.".into(), safe));
+                }
+                if has_yt {
+                    let vid: Vec<Suggestion> = only_of("youtube").into_iter().take(5).collect();
+                    if !vid.is_empty() {
+                        opps.push(("Video topics", "Suggested only on YouTube: people look for these to watch.".into(), vid));
+                    }
+                    let gap: Vec<Suggestion> = by_vol(only_of("google")).into_iter().filter(|x| x.search_volume.unwrap_or(0) > 0).take(5).collect();
+                    if !gap.is_empty() {
+                        opps.push(("Video gap", "Searched on Google, never suggested on YouTube: room for a video nobody made.".into(), gap));
+                    }
+                }
+                if o.sources.iter().any(|x| x == "bing") {
+                    let b: Vec<Suggestion> = only_of("bing").into_iter().take(5).collect();
+                    if !b.is_empty() {
+                        opps.push(("Only on Bing", "A different, often older and desktop audience; worth a line if it fits.".into(), b));
+                    }
+                }
+                let seed_l = StoredValue::new(seed.clone());
                 view! {
-                    <section class="overlap" id="engines">
-                        <h2>
-                            "Across engines"
-                            <span class="count">{labels.join(" · ")}</span>
-                        </h2>
-                        <p class="hint">
-                            "Each engine's suggestions reflect its own audience. A phrase all \
-                             of them offer has demand everywhere; one only YouTube offers is a \
-                             video topic."
-                        </p>
+                    <section class="overlap ov2" id="engines">
+                        <div class="ov2-vd">
+                            <span class="bf-k">{format!("Across engines · {}", labels.join(" · "))}</span>
+                            <p><em>{format!("{share}% of the phrases appear on all {n} engines")}</em>{format!(", and they carry {dshare}% of the measured demand.{lead_txt}{noise_txt}")}</p>
+                        </div>
+                        <div class="ov2-nums">
+                            <div><b>{ins.shared}</b><span>{format!("on all {n} engines")}</span></div>
+                            {ins.only.iter().map(|(k, c, _)| view! { <div><b>{*c}</b><span>{format!("only {}", Source::parse(k).label())}</span></div> }).collect_view()}
+                            <div><b>{format_volume(ins.shared_demand)}</b><span>"searches a month, shared phrases"</span></div>
+                        </div>
+                        {(!opps.is_empty()).then(|| view! {
+                            <div class="ov2-opps">
+                                {opps.into_iter().map(|(t, why, list)| view! {
+                                    <div class="ov2-o">
+                                        <h4>{t}</h4>
+                                        <p>{why}</p>
+                                        <ul>{list.into_iter().map(|x| view! {
+                                            <li><label>
+                                                <input type="checkbox" class="pick" value=x.text.clone() aria-label=format!("Brief {}", x.text)/>
+                                                <span>{x.text.clone()}</span>
+                                                <em>{x.search_volume.filter(|v| *v > 0).map(format_volume).unwrap_or_default()}</em>
+                                            </label></li>
+                                        }).collect_view()}</ul>
+                                    </div>
+                                }).collect_view()}
+                            </div>
+                        })}
+                        <EngineTopics o=o.clone()/>
+                        <EngineChangeView id=sid.get_value() shared=o.shared.iter().map(|x| x.text.clone()).collect()/>
+                        <h3 class="ov2-h">"Every phrase, by engine" <span class="bf-k">"tick any to brief it · Create brief at the bottom of the page"</span></h3>
                         <div class="overlap-grid">
                             <div class="overlap-col shared">
-                                <h3>
-                                    {format!("All {n} agree")}
-                                    <span class="col-count">{o.shared.len()}</span>
-                                </h3>
-                                <OverlapList items=o.shared/>
+                                <h3>{format!("All {n} agree")}<span class="col-count">{o.shared.len()}</span></h3>
+                                <OverlapList items=o.shared seed=seed_l.get_value()/>
                             </div>
                             {o.only.into_iter().map(|(source, items)| {
                                 let label = Source::parse(&source).label();
                                 view! {
                                     <div class=format!("overlap-col only-{source}")>
-                                        <h3>
-                                            {format!("Only {label}")}
-                                            <span class="col-count">{items.len()}</span>
-                                        </h3>
-                                        <OverlapList items/>
+                                        <h3>{format!("Only {label}")}<span class="col-count">{items.len()}</span></h3>
+                                        <OverlapList items seed=seed_l.get_value()/>
                                     </div>
                                 }
                             }).collect_view()}
@@ -5052,32 +5559,56 @@ fn Summarise(kind: &'static str, #[prop(optional)] search_id: Option<String>) ->
     let run = ServerAction::<SummariseSection>::new();
     let sid = search_id.clone().unwrap_or_default();
     let sid_for_resource = sid.clone();
-    let cached = Resource::new(
-        move || (sid_for_resource.clone(), run.version().get()),
-        move |(id, _)| async move {
+    // Fetched in the browser only. As a server-rendered resource, one created
+    // after load (in the readings drawer) could pick up another section's
+    // stored data and show it under the wrong heading.
+    let cached = LocalResource::new(move || {
+        let id = sid_for_resource.clone();
+        let _ = run.version().get();
+        async move {
             // Reading the cache must not create one: refresh false, and the
             // error when nothing is stored is the normal case, not a fault.
-            summarise_section(kind.to_string(), Some(id), Some(false))
-                .await
-                .ok()
-        },
-    );
+            summarise_section(kind.to_string(), Some(id), Some(false)).await.ok()
+        }
+    });
     let show_facts = RwSignal::new(false);
+    let has = move || run.value().get().is_some_and(|r| r.is_ok()) || cached.get().flatten().is_some();
+    // Whether there is anything to read; checked without calling the model
+    let sid_ready = sid.clone();
+    let ready = LocalResource::new(move || {
+        let id = sid_ready.clone();
+        async move { summarise_ready(kind.to_string(), Some(id)).await.ok().flatten() }
+    });
+    // An empty section says what would fill it, instead of offering a reading
+    let empty = move || if has() { None } else { ready.get().flatten() };
+    let fill_hint = move |reason: String| -> (String, Option<(&'static str, &'static str)>) {
+        match kind {
+            "youtube" => ("Nothing to read yet: this topic has not been compared on YouTube.".into(), Some(("Compare on YouTube ›", "/youtube"))),
+            "answers" => ("Nothing to read yet: no questions have been put to the answer engine.".into(), Some(("Ask the answer engine ›", "#engine"))),
+            _ => (format!("Nothing to read yet: {reason}."), None),
+        }
+    };
 
     view! {
-        <span class="summarise">
+        {move || empty().map(|reason| {
+            let (text, link) = fill_hint(reason);
+            view! {
+                <p class="summarise-empty">{text}{link.map(|(l, href)| view! { " "<a href=href>{l}</a> })}</p>
+            }
+        })}
+        <span class="summarise" class:is-hidden=move || empty().is_some()>
             <ActionForm action=run attr:class="summarise-form">
                 <input type="hidden" name="kind" value=kind/>
                 <input type="hidden" name="search_id" value=sid/>
                 <input type="hidden" name="refresh" value="true"/>
                 <button type="submit" class="brain" disabled=move || run.pending().get()
                         title="Read this section and say what to do about it">
-                    {move || if run.pending().get() { "thinking..." } else { "AI reading" }}
+                    {move || if run.pending().get() { "Reading…" } else if has() { "Read again" } else { "AI reading" }}
                 </button>
             </ActionForm>
         </span>
         {move || run.value().get().and_then(|r| r.err()).map(|e| view! {
-            <p class="error">{e.to_string()}</p>
+            <p class="error">{e.to_string().trim_start_matches("error running server function: ").to_string()}</p>
         })}
         <Suspense fallback=|| ()>
             {move || {
@@ -5087,7 +5618,7 @@ fn Summarise(kind: &'static str, #[prop(optional)] search_id: Option<String>) ->
                     let facts = sum.facts.clone();
                     view! {
                         <div class="ai-summary">
-                            <div class="ai-summary-body" inner_html=crate::markdown::to_html(&sum.summary)></div>
+                            <div class="ai-summary-body" inner_html=crate::markdown::to_html(&bullets(&sum.summary))></div>
                             <p class="hint">
                                 {format!("{} · {}", sum.model, sum.created_at)}
                                 " · "
@@ -5106,227 +5637,37 @@ fn Summarise(kind: &'static str, #[prop(optional)] search_id: Option<String>) ->
     }
 }
 
-/// Published pages and whether the work paid off.
-///
-/// The app stops at the draft; this is what happens after. A page, the
-/// phrases it was written for, its position, and whether the assistant
-/// cites it. Checked weekly by the same loop that runs the watches.
-#[component]
-fn PagesPage() -> impl IntoView {
-    let track = ServerAction::<TrackPage>::new();
-    let check = ServerAction::<CheckTrackedPage>::new();
-    let toggle = ServerAction::<UntrackPage>::new();
-    let pages = Resource::new(
-        move || {
-            (
-                track.version().get(),
-                check.version().get(),
-                toggle.version().get(),
-            )
-        },
-        |_| list_tracked_pages(),
-    );
-
-    view! {
-        <section class="tp-hero">
-            <h1>"Published pages"</h1>
-            <p class="sub">
-                "Where a published page ranks for the phrases it was written for, and whether \
-                 the assistant cites it. Checked weekly or on demand, about $0.02 a check."
-            </p>
-        </section>
-
-        <div class="tp-grid">
-            <div class="tp-main">
-                <Transition fallback=|| ()>
-                    {move || pages.get().and_then(|r| r.ok()).map(|list| {
-                        if list.is_empty() {
-                            return view! {
-                                <p class="tp-empty">"No pages tracked yet. Add one after you publish."</p>
-                            }.into_any();
-                        }
-                        list.into_iter().map(|p| view! {
-                            <PageCard page=p check=check toggle=toggle/>
-                        }).collect_view().into_any()
-                    })}
-                </Transition>
-                {move || check.value().get().and_then(|r| r.err()).map(|e| view! {
-                    <p class="error">{e.to_string()}</p>
-                })}
-
-                <ActionForm action=track attr:class="tp-add">
-                    <h2>"Track a page"</h2>
-                    <div class="tp-add-row">
-                        <label class="tp-field tp-field-url">
-                            <span>"Page URL"</span>
-                            <input type="url" name="url" placeholder="https://yoursite.pl/the-article"
-                                   autocomplete="off" required/>
-                        </label>
-                        <label class="tp-field">
-                            <span>"Topic it was written for"</span>
-                            <input type="text" name="topic" placeholder="kredyt hipoteczny"
-                                   autocomplete="off" required/>
-                        </label>
-                    </div>
-                    <label class="tp-field">
-                        <span>"Phrases to check " <small>"one per line, optional: the topic is used if empty"</small></span>
-                        <textarea name="phrases" rows="2" placeholder="ranking kredytów hipotecznych"></textarea>
-                    </label>
-                    <div class="tp-add-foot">
-                        <label class="tp-field tp-field-inline">
-                            <span>"Market"</span>
-                            <select name="market" aria-label="Market">
-                                {MARKETS.iter().map(|m| view! {
-                                    <option value=format!("{}-{}", m.language, m.country)
-                                            selected=m.country == "pl">{m.label}</option>
-                                }).collect_view()}
-                            </select>
-                        </label>
-                        <button type="submit" class="brief-submit" disabled=move || track.pending().get()>
-                            {move || if track.pending().get() { "Adding..." } else { "Track this page" }}
-                        </button>
-                    </div>
-                    {move || track.value().get().and_then(|r| r.err()).map(|e| view! {
-                        <p class="error">{e.to_string()}</p>
-                    })}
-                </ActionForm>
-            </div>
-            <aside class="start-side tp-side">
-                <div class="side-block">
-                    <h3 class="side-label">"AI reading"</h3>
-                    <Summarise kind="pages"/>
-                </div>
-            </aside>
-        </div>
+/// A server error as a person reads it: without the framework's prefix
+fn plain_error(e: &ServerFnError) -> String {
+    let s = e.to_string();
+    let s = s
+        .trim_start_matches("error running server function: ")
+        .trim_start_matches("error serializing server function arguments: ");
+    if s.contains("missing field") || s.starts_with("Deserialization error") {
+        "Something in the form was missing. Reload the page and try again.".to_string()
+    } else {
+        s.to_string()
     }
 }
 
-/// One tracked page: what it is, a sentence on where it stands, the numbers
-/// that sentence rests on, each phrase's position, and the checks over time.
-#[component]
-fn PageCard(
-    page: TrackedPage,
-    check: ServerAction<CheckTrackedPage>,
-    toggle: ServerAction<UntrackPage>,
-) -> impl IntoView {
-    let p = page;
-    let verdict = p.verdict();
-    let movement = p.movement().filter(|m| *m != 0);
-    let latest = p.latest().cloned();
-    let best = latest.as_ref().and_then(|c| c.best_rank);
-    let cited = latest.as_ref().and_then(|c| c.cited);
-    let checked = latest.as_ref().map(|c| c.checked_at.clone()).unwrap_or_else(|| "never".into());
-    let good = best.is_some_and(|r| r <= 10) || matches!(cited, Some(true)) && best.is_some();
-    let lost = best.is_none() && p.checks.iter().skip(1).any(|c| c.best_rank.is_some());
-    // Oldest first, so the strip reads left to right.
-    let history: Vec<PageCheck> = p.checks.iter().rev().cloned().collect();
-    let host = p.url
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .trim_start_matches("www.")
-        .trim_end_matches('/')
-        .to_string();
-    let id = p.id.clone();
-    let id_for_toggle = p.id.clone();
-
-    view! {
-        <article class="tp-card" class:off=!p.enabled>
-            <header class="tp-head">
-                <div class="tp-title">
-                    <div class="tp-name">
-                        <h2>{p.topic.clone()}</h2>
-                        <span class="tp-market">{format!("{} / {}", p.country.to_uppercase(), p.language.to_uppercase())}</span>
-                    </div>
-                    <a class="tp-url" href=p.url.clone() target="_blank" rel="noreferrer">{host}" ↗"</a>
-                </div>
-                <div class="tp-actions">
-                    <ActionForm action=toggle attr:class="watch-form">
-                        <input type="hidden" name="page_id" value=id_for_toggle/>
-                        <button type="submit" class="watch" class:on=p.enabled
-                                title=if p.enabled { "Click to pause the weekly check" } else { "Click to check weekly again" }>
-                            <span class="watch-dot"></span>
-                            {if p.enabled { "Weekly" } else { "Paused" }}
-                        </button>
-                    </ActionForm>
-                    <ActionForm action=check attr:class="youtube-form">
-                        <input type="hidden" name="page_id" value=id/>
-                        <button type="submit" class="tp-btn" disabled=move || check.pending().get()>
-                            {move || if check.pending().get() { "Checking..." } else { "Check now" }}
-                        </button>
-                    </ActionForm>
-                </div>
-            </header>
-
-            <p class="tp-verdict" class:good=good class:lost=lost>{verdict}</p>
-
-            <div class="tp-stats">
-                <div class="tp-stat">
-                    <span>"Best position"</span>
-                    <b>
-                        {best.map(|r| format!("#{r}")).unwrap_or_else(|| "–".into())}
-                        {movement.map(|m| {
-                            let better = m < 0;
-                            view! {
-                                <small class=if better { "trend up" } else { "trend down" }>
-                                    {if better { format!("▲ {}", -m) } else { format!("▼ {m}") }}
-                                </small>
-                            }
-                        })}
-                    </b>
-                    <small>{if best.is_some() { "of the top 100" } else { "not in the top 100" }}</small>
-                </div>
-                <div class="tp-stat">
-                    <span>"Cited by the assistant"</span>
-                    <b class:yes=matches!(cited, Some(true))>
-                        {match cited { Some(true) => "Yes", Some(false) => "No", None => "–" }}
-                    </b>
-                    <small>"Perplexity"</small>
-                </div>
-                <div class="tp-stat">
-                    <span>"Last checked"</span>
-                    <b class="tp-stat-text">{checked}</b>
-                    <small>{format!("{} checks so far", p.checks.len())}</small>
-                </div>
-            </div>
-
-            {latest.map(|c| view! {
-                <div class="tp-section">
-                    <h3>"Phrases"</h3>
-                    <ul class="tp-phrases">
-                        {c.ranks.into_iter().map(|r| view! {
-                            <li>
-                                <span>{r.phrase}</span>
-                                {match r.rank {
-                                    Some(v) => view! { <b class:top=v <= 10>{format!("#{v}")}</b> }.into_any(),
-                                    None => view! { <em>"not in top 100"</em> }.into_any(),
-                                }}
-                            </li>
-                        }).collect_view()}
-                    </ul>
-                </div>
-            })}
-
-            {(history.len() > 1).then(|| view! {
-                <div class="tp-section">
-                    <h3>"History" <small>"best position at each check, oldest first"</small></h3>
-                    <ol class="tp-history">
-                        {history.into_iter().map(|c| {
-                            let ranked = c.best_rank.is_some();
-                            view! {
-                                <li class:miss=!ranked title=c.checked_at.clone()>
-                                    <b>{c.best_rank.map(|r| format!("#{r}")).unwrap_or_else(|| "–".into())}</b>
-                                    <span class="tp-cited" class:on=matches!(c.cited, Some(true))>
-                                        {if matches!(c.cited, Some(true)) { "[cited]" } else { "not cited" }}
-                                    </span>
-                                    <small>{c.checked_at.clone()}</small>
-                                </li>
-                            }
-                        }).collect_view()}
-                    </ol>
-                </div>
-            })}
-        </article>
-    }
+/// Models often run a list together in one paragraph, "• a • b • c"; this
+/// puts each bullet on its own markdown line so it renders as a list
+fn bullets(s: &str) -> String {
+    s.lines()
+        .map(|l| {
+            let t = l.trim_start();
+            // a line that is only a bold phrase ("**Kolejne kroki:**") is a heading
+            if t.starts_with("**") && t.trim_end().trim_end_matches(':').ends_with("**") && t.matches("**").count() == 2 {
+                return format!("#### {}", t.trim_end().trim_matches('*').trim_end_matches("**:").trim_end_matches(':').trim_matches('*'));
+            }
+            if t.contains('•') {
+                t.split('•').map(str::trim).filter(|p| !p.is_empty()).map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n")
+            } else {
+                l.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// What to write first: every signal in the run, reduced to an order./// What to write first: every signal in the run, reduced to an order.
@@ -5387,55 +5728,77 @@ fn Priorities(seed: String, items: Vec<Suggestion>, market: String, search_id: S
         <section class="priorities" id="start">
             <div class="start-card">
                 <div class="start-head">
-                    <h2>"Where to start"</h2>
+                    <h2>"Start here"</h2>
                     <span class="count" title="Ordered by how much of this run's demand a topic carries, \
                         how contested it is, how often it is asked as a question, and which way it is \
                         moving. Tick a topic to brief it.">
-                        {format!("{n} topics, by opportunity")}
+                        {format!("the three with the best odds · {n} topics in all")}
                     </span>
                 </div>
-                <div class="lines">
-                    {ranked.into_iter().enumerate().map(|(i, p)| {
-                        let hidden = move || i >= PREVIEW && !show_all.get();
-                        let fmt = p.format.label();
-                        // One signal per line, the strongest: rising, asked, then bidding.
-                        let rising = p.trend.filter(|t| *t >= 20);
-                        let falling = p.trend.filter(|t| *t <= -20);
-                        let signal = if let Some(t) = rising {
-                            Some(view! { <span class="up">{format!("+{}% YoY", group_thousands(t as i64))}</span> }.into_any())
+                {
+                    let pick = move |i: usize, topic: String| view! {
+                        <input type="checkbox" class="pick" value=topic aria-label="pick this topic for a content brief"
+                            on:change=move |ev| { let on = event_target_checked(&ev); picked.update(|v| v[i] = on); }/>
+                    };
+                    let tag = |p: &crate::aeo::Priority| -> Option<(String, bool)> {
+                        if let Some(t) = p.trend.filter(|t| *t >= 20) {
+                            Some((format!("+{}% a year", group_thousands(t as i64)), true))
                         } else if p.asked > 0 {
-                            Some(view! { <span>{format!("{} asked", format_volume(p.asked))}</span> }.into_any())
+                            Some((format!("{} asked", format_volume(p.asked)), false))
                         } else if let Some(c) = p.competition {
-                            Some(view! { <span>{format!("Bidding {c}/100")}</span> }.into_any())
+                            Some((format!("bidding {c}/100"), c < 30))
                         } else {
-                            falling.map(|t| view! { <span>{format!("{}% YoY", group_thousands(t as i64))}</span> }.into_any())
-                        };
-                        view! {
-                            <label class="line" class:hidden-item=hidden title=p.why.clone()>
-                                <input type="checkbox" class="pick" value=p.topic.clone()
-                                       aria-label="pick this topic for a content brief"
-                                       on:change=move |ev| {
-                                           let on = event_target_checked(&ev);
-                                           picked.update(|v| v[i] = on);
-                                       }/>
-                                <span class="line-main">
-                                    <span class="line-name">{p.topic.clone()}</span>
-                                    <span class="line-meta">
-                                        <span>{fmt}</span>
-                                        {signal}
-                                    </span>
-                                </span>
-                                <span class="line-vol"><b>{format_volume(p.volume)}</b></span>
-                            </label>
+                            p.trend.map(|t| (format!("{}% a year", group_thousands(t as i64)), false))
                         }
-                    }).collect_view()}
-                </div>
-                {(n > PREVIEW).then(|| view! {
-                    <button type="button" class="expand" on:click=move |_| show_all.update(|s| *s = !*s)>
-                        {move || if show_all.get() { "Show fewer".to_string() }
-                                 else { format!("+{} more topics", n - PREVIEW) }}
-                    </button>
-                })}
+                    };
+                    let (top, rest): (Vec<_>, Vec<_>) = ranked.into_iter().enumerate().partition(|(i, _)| *i < 3);
+                    let rest_n = rest.len();
+                    view! {
+                        <div class="st3">
+                            {top.into_iter().map(|(i, p)| {
+                                let up = p.trend.filter(|t| *t >= 20);
+                                view! {
+                                    <label class="st3-c" data-on=move || picked.with(|v| v[i]).then_some("")>
+                                        {pick(i, p.topic.clone())}
+                                        <span class="st3-r">{format!("{} · {}", i + 1, p.format.label())}</span>
+                                        <b class="st3-t">{p.topic.clone()}</b>
+                                        <span class="st3-why">{p.why.clone()}</span>
+                                        <span class="st3-n">
+                                            <span><b>{format_volume(p.volume)}</b>"searches"</span>
+                                            {match up {
+                                                Some(t) => view! { <span><b data-up="">{format!("+{}%", group_thousands(t as i64))}</b>"a year"</span> }.into_any(),
+                                                None if p.asked > 0 => view! { <span><b>{format_volume(p.asked)}</b>"asked"</span> }.into_any(),
+                                                None => view! { <span><b>{p.trend.map(|t| format!("{t}%")).unwrap_or_else(|| "–".into())}</b>"a year"</span> }.into_any(),
+                                            }}
+                                            <span><b>{p.competition.map(|c| c.to_string()).unwrap_or_else(|| "–".into())}</b>"competition"</span>
+                                        </span>
+                                    </label>
+                                }
+                            }).collect_view()}
+                        </div>
+                        <div class="st3-list">
+                            {rest.into_iter().map(|(i, p)| {
+                                let hidden = move || i >= PREVIEW && !show_all.get();
+                                let t = tag(&p);
+                                view! {
+                                    <label class="st3-l" class:hidden-item=hidden title=p.why.clone()>
+                                        {pick(i, p.topic.clone())}
+                                        <span class="st3-l__n">{i + 1}</span>
+                                        <span class="st3-l__t">{p.topic.clone()}<em>{format!(" · {}", p.format.label())}</em></span>
+                                        {t.map(|(t, hot)| view! { <span class="st3-tag" data-hot=hot.then_some("")>{t}</span> })}
+                                        <b class="st3-l__v">{format_volume(p.volume)}</b>
+                                    </label>
+                                }
+                            }).collect_view()}
+                        </div>
+                        {(rest_n + 3 > PREVIEW).then(|| view! {
+                            <button type="button" class="expand st3-more" on:click=move |_| show_all.update(|s| *s = !*s)>
+                                {move || if show_all.get() { "Show fewer".to_string() }
+                                         else { format!("+{} more topics", n - PREVIEW) }}
+                            </button>
+                        })}
+                    }
+                }
                 <div class="start-foot">
                     <div class="start-total">
                         {move || if picked_n() == 0 {
@@ -5515,7 +5878,6 @@ fn PromptSelection(
     let approve = ServerAction::<ApprovePrompts>::new();
     let suggestion = recommended(&discovery.candidates);
     let filter = RwSignal::new(String::new());
-    let filter_candidates = StoredValue::new(discovery.candidates.clone());
     let selected = RwSignal::new(if discovery.approved.is_empty() {
         suggestion.clone()
     } else {
@@ -5532,96 +5894,98 @@ fn PromptSelection(
     });
     let id_for_toggle = id.clone();
     let approval_id = id.clone();
+    let total = discovery.candidates.len();
+    let mut intents: Vec<(String, usize)> = Vec::new();
+    for c in &discovery.candidates {
+        match intents.iter_mut().find(|(i, _)| *i == c.intent) {
+            Some(x) => x.1 += 1,
+            None => intents.push((c.intent.clone(), 1)),
+        }
+    }
+    let max_asked = discovery.candidates.iter().filter_map(|c| crate::prompt_discovery::metrics(c).0).max().unwrap_or(1).max(1);
     view! {
-        <div class="prompt-discovery">
-        <h3>"Discover and approve prompts"</h3>
-        <p class="hint">"Questions, comparisons and recommendations from this search, ranked by how often they are asked. Pick up to 20."</p>
-        <details class="how">
-            <summary>"How prompts are picked"</summary>
-            <p class="hint">"Taken from this search only, no AI-generated suggestions. Duplicates merge case, spacing, trailing question marks, versus/vs spellings, and exact English ‘how much does X cost’ / ‘what is the price of X’ templates. "
-                "Intent labels are keyword heuristics. Recommendations rotate across intents, up to 20. Within each intent, rank by Asked, then Google, then Bing, then alphabetically. Known zero ranks above unknown. For merged observations each metric uses its highest observed value, never a sum."
-            </p>
-            <p class="hint">"Google and Bing are monthly searches. Asked is DataForSEO's PAA-derived relative signal, not AI query counts. Unknown stays unknown, and the metrics are never added together."</p>
-        </details>
+        <div class="prompt-discovery ae-pk">
         <fieldset disabled=move || approve.pending().get() || run.pending().get()>
-            <legend>"Choose 1 to 20 prompts"</legend>
-            <label>"Filter candidates"
-                <input type="search" placeholder="Filter prompts or intent" aria-label="Filter prompt candidates"
+            <div class="ae-pk__tools">
+                <input type="search" class="pt-filter" placeholder="Filter prompts" aria-label="Filter prompt candidates"
                     prop:value=move || filter.get() on:input=move |ev| filter.set(event_target_value(&ev))/>
-            </label>
-            <p class="hint" aria-live="polite">{move || {
-                let query = filter.get();
-                filter_candidates.with_value(|candidates| format!("{} of {} candidates shown. Filtering does not change your selection or approval.",
-                    candidates.iter().filter(|c| crate::prompt_discovery::matches_filter(c, &query)).count(), candidates.len()))
-            }}</p>
-            <button type="button" on:click=move |_| selected.set(suggestion.clone())>"Use balanced recommendation"</button>
-            <button type="button" on:click=move |_| selected.set(approved.get()) disabled=move || approved.get().is_empty()>"Restore approved set"</button>
-            <p aria-live="polite">{move || format!("{} selected / 20", selected.get().len())}</p>
-            {discovery.candidates.is_empty().then(|| view! { <p class="hint">"No eligible questions, comparisons, recommendations or alternatives in this search yet."</p> })}
-            <ul class="q-list">
+                <div class="rs-seg" role="tablist" aria-label="Intent">
+                    <button type="button" class="rs-seg__o" data-on=move || filter.get().is_empty().then_some("") on:click=move |_| filter.set(String::new())>"All "<span class="rs-n">{total}</span></button>
+                    {intents.into_iter().map(|(i, n)| {
+                        let i2 = i.clone();
+                        let i3 = i.clone();
+                        view! { <button type="button" class="rs-seg__o" data-on=move || (filter.get() == i2).then_some("") on:click=move |_| filter.set(i3.clone())>{i}" "<span class="rs-n">{n}</span></button> }
+                    }).collect_view()}
+                </div>
+                <button type="button" class="bf-btn" on:click=move |_| selected.set(suggestion.clone())>"Balanced 20"</button>
+                <button type="button" class="bf-btn" on:click=move |_| selected.set(approved.get()) disabled=move || approved.get().is_empty()>"Restore approved"</button>
+            </div>
+            {(total == 0).then(|| view! { <p class="bf-k ae-pad">"No eligible questions, comparisons, recommendations or alternatives in this search yet."</p> })}
+            <div class="ae-pk__scroll">
+            <table class="ae-pk__t">
+                <thead><tr><th></th><th>"Prompt"</th><th>"Intent"</th><th class="num">"Asked"</th><th class="num">"Google / mo"</th><th class="num">"Bing"</th><th class="num">"Source"</th></tr></thead>
+                <tbody>
                 {discovery.candidates.into_iter().map(|candidate| {
                     let text = candidate.text.clone();
                     let checked_text = text.clone();
                     let filter_candidate = candidate.clone();
                     let visible = Memo::new(move |_| crate::prompt_discovery::matches_filter(&filter_candidate, &filter.get()));
                     let (asked, google, bing) = crate::prompt_discovery::metrics(&candidate);
-                    let metric_text = |v: Option<i64>| v.map(|n| n.to_string()).unwrap_or_else(|| "unknown".into());
+                    let m = |v: Option<i64>| v.map(format_volume).unwrap_or_else(|| "–".into());
+                    let prov = candidate.provenance.iter().map(|p| format!("{} / {} · {} · original: {} · {} {}", p.provider, p.source, p.collected_at, p.original, p.category, p.modifier)).collect::<Vec<_>>().join("\n");
                     view! {
-                        <li hidden=move || !visible.get() style:display=move || if visible.get() { "" } else { "none" }>
-                            <label>
-                                <input type="checkbox"
-                                    prop:checked=move || selected.with(|s| s.contains(&checked_text))
-                                    on:change=move |ev| {
-                                        let checked = event_target_checked(&ev);
-                                        selected.update(|s| {
-                                            if checked && !s.contains(&text) { s.push(text.clone()); }
-                                            else if !checked { s.retain(|v| v != &text); }
-                                        });
-                                    }/>
-                                {candidate.text.clone()} " · " {candidate.intent}
-                            </label>
-                            <span class="hint">{format!("Asked: {} · Google: {} · Bing: {}", metric_text(asked), metric_text(google), metric_text(bing))}</span>
-                            <details>
-                                <summary>{match candidate.provenance.len() { 1 => "1 source".to_string(), n => format!("{n} sources") }}</summary>
-                                <ul>
-                                    {candidate.provenance.into_iter().map(|p| view! {
-                                        <li>
-                                            <a href=format!("/search/{}", p.search_id)>{format!("{} / {} · {}", p.provider, p.source, p.collected_at)}</a>
-                                            {format!(" · Original: {} · Category: {} · Modifier: {} · Google: {} · Bing: {} · Asked: {}",
-                                                p.original, p.category, p.modifier,
-                                                p.google_volume.map(|v| v.to_string()).unwrap_or_else(|| "unknown".into()),
-                                                p.bing_volume.map(|v| v.to_string()).unwrap_or_else(|| "unknown".into()),
-                                                p.asked_signal.map(|v| v.to_string()).unwrap_or_else(|| "unknown".into()))}
-                                        </li>
-                                    }).collect_view()}
-                                </ul>
-                            </details>
-                        </li>
+                        <tr hidden=move || !visible.get()>
+                            <td><input type="checkbox" aria-label=format!("Use {}", candidate.text)
+                                prop:checked=move || selected.with(|s| s.contains(&checked_text))
+                                on:change=move |ev| {
+                                    let checked = event_target_checked(&ev);
+                                    selected.update(|s| {
+                                        if checked && !s.contains(&text) { s.push(text.clone()); }
+                                        else if !checked { s.retain(|v| v != &text); }
+                                    });
+                                }/></td>
+                            <td class="ae-pk__p">{candidate.text.clone()}</td>
+                            <td><span class="ae-chip">{candidate.intent.clone()}</span></td>
+                            <td class="num"><span class="ae-mini"><i style=format!("width:{:.0}%", asked.unwrap_or(0) as f64 / max_asked as f64 * 100.0)></i></span>{m(asked)}</td>
+                            <td class="num">{m(google)}</td>
+                            <td class="num">{m(bing)}</td>
+                            <td class="num bf-k" title=prov>{match candidate.provenance.len() { 1 => "1".to_string(), n => n.to_string() }}</td>
+                        </tr>
                     }
                 }).collect_view()}
-            </ul>
-            <ActionForm action=approve>
-                <input type="hidden" name="search_id" value=approval_id/>
-                <input type="hidden" name="prompts" value=move || serde_json::to_string(&selected.get()).unwrap_or_default()/>
-                <button type="submit" class="brief-submit" disabled=move || { matches_approval.get() || selected.get().is_empty() || selected.get().len() > 20 }>
-                    {move || if approve.pending().get() { "Saving approval..." } else { "Approve this prompt set" }}
-                </button>
-            </ActionForm>
+                </tbody>
+            </table>
+            </div>
+            <div class="ae-pk__foot">
+                <span><b>{move || format!("{} of 20", selected.get().len())}</b>
+                    <span class="bf-k">{move || if matches_approval.get() { " · approved: runs and the schedule use exactly this set" } else { " · not approved yet: save it before asking" }}</span></span>
+                <span class="ae-pk__acts">
+                    <AskAiToggle id=id_for_toggle/>
+                    <ActionForm action=approve attr:class="ae-form">
+                        <input type="hidden" name="search_id" value=approval_id/>
+                        <input type="hidden" name="prompts" value=move || serde_json::to_string(&selected.get()).unwrap_or_default()/>
+                        <button type="submit" class="bf-btn" disabled=move || { matches_approval.get() || selected.get().is_empty() || selected.get().len() > 20 }>
+                            {move || if approve.pending().get() { "Saving…" } else { "Save as approved" }}
+                        </button>
+                    </ActionForm>
+                    <ActionForm action=run attr:class="ae-form">
+                        <input type="hidden" name="search_id" value=id/>
+                        <button type="submit" class="bf-btn bf-btn--primary" disabled=move || !matches_approval.get() || approve.pending().get() || run.pending().get()>
+                            {move || if run.pending().get() { "Asking…".to_string() }
+                                else if approved.get().is_empty() { "Ask prompts".to_string() }
+                                else { format!("Ask {} prompts · ${:.2}", approved.get().len(), approved.get().len() as f64 * 0.0065) }}
+                        </button>
+                    </ActionForm>
+                </span>
+            </div>
         </fieldset>
-        {move || approve.value().get().and_then(|v| v.err()).map(|e| view! { <p class="error">{e.to_string()}</p> })}
-        <p class="hint" aria-live="polite">{move || if matches_approval.get() {
-            "Approved. On-demand and scheduled runs use exactly this stored set, even after new searches."
-        } else {
-            "This selection is not approved. Approve it before running. Unsaved edits do not replace the previously approved schedule."
-        }}</p>
-        <ActionForm action=run attr:class="youtube-form">
-            <input type="hidden" name="search_id" value=id/>
-            <button type="submit" class="brief-submit" disabled=move || !matches_approval.get() || approve.pending().get() || run.pending().get()>
-                {move || if run.pending().get() { "Asking approved prompts...".to_string() }
-                    else { format!("Ask {} approved prompts", approved.get().len()) }}
-            </button>
-        </ActionForm>
-        <AskAiToggle id=id_for_toggle/>
+        {move || approve.value().get().and_then(|v| v.err()).map(|e| view! { <p class="error ae-pad">{plain_error(&e)}</p> })}
+        <details class="how ae-how">
+            <summary>"How prompts are picked"</summary>
+            <p>"Taken from this search only, no AI-generated suggestions. Duplicates merge case, spacing, trailing question marks, versus/vs spellings, and exact English ‘how much does X cost’ / ‘what is the price of X’ templates. "
+                "Intent labels are keyword heuristics. Balanced 20 rotates across intents. Within each intent, rank by Asked, then Google, then Bing, then alphabetically. Known zero ranks above unknown. For merged observations each metric uses its highest observed value, never a sum."</p>
+            <p>"Google and Bing are monthly searches. Asked is DataForSEO's PAA-derived relative signal, not AI query counts. Unknown stays unknown, and the metrics are never added together."</p>
+        </details>
         </div>
     }
 }
@@ -5642,139 +6006,183 @@ fn AnswerEngine(id: String) -> impl IntoView {
         |(id, _)| ai_answer_runs(id),
     );
     let open = RwSignal::new(None::<String>);
+    // 0 results, 1 matrix, 2 prompts; prompts until there is a run to show
+    let tab = RwSignal::new(None::<u8>);
+    let has_run = move || runs.get().and_then(|r| r.ok()).is_some_and(|l| !l.is_empty());
+    let current = move || tab.get().unwrap_or(if has_run() { 0 } else { 2 });
+    let id_ask = StoredValue::new(id.clone());
+    Effect::new(move |_| {
+        if run.value().get().is_some_and(|r| r.is_ok()) {
+            tab.set(Some(0));
+        }
+    });
+    let ask_button = move |label: &'static str| view! {
+        <ActionForm action=run attr:class="ae-form">
+            <input type="hidden" name="search_id" value=id_ask.get_value()/>
+            <button type="submit" class="bf-btn bf-btn--primary" disabled=move || run.pending().get()>
+                {move || if run.pending().get() { "Asking…" } else { label }}
+            </button>
+        </ActionForm>
+    };
 
     view! {
-        <section class="answer-engine" id="ai-answers">
-            <h2>
-                "Ask the answer engine" <span class="count">"Perplexity"</span>
-            </h2>
-            <p class="hint">"Approve a reproducible prompt set first. Running it sends paid requests to Perplexity through DataForSEO and records citations."</p>
-            <PromptPicker id run/>
-            {move || run.value().get().and_then(|r| r.err()).map(|e| view! {
-                <p class="error">{e.to_string()}</p>
-            })}
+        <section class="answer-engine ae" id="ai-answers">
+            <div class="ae-hd">
+                <div class="rs-seg" role="tablist" aria-label="View">
+                    <button type="button" class="rs-seg__o" data-on=move || (current() == 0).then_some("") on:click=move |_| tab.set(Some(0)) disabled=move || !has_run()>"Results"</button>
+                    <button type="button" class="rs-seg__o" data-on=move || (current() == 1).then_some("") on:click=move |_| tab.set(Some(1)) disabled=move || !has_run()>"Matrix"</button>
+                    <button type="button" class="rs-seg__o" data-on=move || (current() == 2).then_some("") on:click=move |_| tab.set(Some(2))>"Prompts"</button>
+                </div>
+            </div>
+            {move || run.value().get().and_then(|r| r.err()).map(|e| view! { <p class="error ae-err">{plain_error(&e)}</p> })}
+
+            <div hidden=move || current() != 2>
+                <PromptPicker id run/>
+            </div>
+
             <Suspense fallback=|| ()>
-                {move || runs.get().and_then(|r| r.ok()).filter(|l| l.len() > 1).map(|l| {
-                    // Oldest first, so the series reads left to right.
-                    let mut hist: Vec<(String, usize, usize)> = l.iter()
-                        .map(|r| (r.created_at.clone(), r.hits(), r.answers.len()))
-                        .collect();
+                {move || runs.get().and_then(|r| r.ok()).filter(|l| !l.is_empty()).map(|l| {
+                    let r = l[0].clone();
+                    // oldest first, so the series reads left to right
+                    let mut hist: Vec<(String, usize, usize)> = l.iter().take(8).map(|r| (r.created_at.clone(), r.hits(), r.answers.len())).collect();
                     hist.reverse();
-                    view! {
-                        <div class="ai-history">
-                            <span class="hint">"Cited in:"</span>
-                            {hist.into_iter().map(|(when, hits, total)| view! {
-                                <span class="ai-point" class:zero=hits == 0 title=when>
-                                    {format!("{hits}/{total}")}
-                                </span>
-                            }).collect_view()}
-                        </div>
-                    }
-                })}
-                {move || runs.get().and_then(|r| r.ok()).and_then(|l| l.into_iter().next()).map(|r| {
                     let total = r.answers.len();
                     let hits = r.hits();
                     let board = r.leaderboard();
-                    let open_qs = r.open_questions().len();
+                    let open_qs: Vec<String> = r.open_questions().iter().map(|a| a.question.clone()).collect();
                     let regulars = r.regulars();
                     let domain = r.domain.clone();
-                    let headline = if domain.is_empty() {
-                        "Set your site in the header to see how often you are cited.".to_string()
+                    let lead = board.first().cloned();
+                    let (em, rest) = if domain.is_empty() {
+                        ("Set your site in Settings".to_string(), " to see how often you are cited.".to_string())
                     } else if hits == 0 {
-                        format!("{domain} is cited in none of the {total} answers.")
+                        (format!("{domain} is cited in none of the {total} answers."), String::new())
                     } else {
-                        format!("{domain} is cited in {hits} of {total} answers.")
+                        (format!("{domain} is cited in {hits} of {total} answers."), String::new())
                     };
+                    let rest = format!("{rest}{}", match &lead {
+                        Some((d, n)) => format!(" {} sites share the citations; {d} leads with {n}.", board.len()),
+                        None => " No answer cited any site.".to_string(),
+                    });
+                    let max_n = lead.as_ref().map(|x| x.1).unwrap_or(1).max(1);
+                    let max_h = hist.iter().map(|h| h.2).max().unwrap_or(1).max(1);
+                    // matrix columns: the most cited sites, and yours last
+                    let mut cols: Vec<String> = board.iter().take(9).map(|(d, _)| d.clone()).collect();
+                    if !domain.is_empty() {
+                        cols.retain(|d| d != &domain);
+                        cols.push(domain.clone());
+                    }
+                    let answers = r.answers.clone();
+                    let answers_m = r.answers.clone();
+                    let dom_m = domain.clone();
                     view! {
-                        <p class="advice-headline">{headline}</p>
-                        <div class="yt-grid">
-                            <div class="yt-card">
-                                <h3>"Who the assistant cites" <span class="count">{board.len()}</span></h3>
-                                <p class="hint">{format!("Across {total} answers. This is the source list to beat.")}</p>
-                                <ul class="q-list">
-                                    {board.iter().take(12).map(|(d, n)| {
-                                        let mine = !domain.is_empty() && d == &domain;
-                                        let pct = (*n as f64 / total.max(1) as f64 * 100.0).round() as i64;
-                                        view! {
-                                            <li class:mine=mine>
-                                                <a href=format!("https://{d}") target="_blank" rel="noreferrer">{d.clone()}</a>
-                                                <span class="num">
-                                                    <span class="bar" style=format!("--w:{pct}%")></span>
-                                                    {format!("{n}/{total}")}
-                                                </span>
-                                            </li>
-                                        }
-                                    }).collect_view()}
-                                </ul>
+                        // ---- B: results ----
+                        <div hidden=move || current() != 0>
+                            <div class="ae-vd">
+                                <div>
+                                    <span class="bf-k">{format!("Perplexity · {total} prompts · {}", r.created_at)}</span>
+                                    <p><em>{em}</em>{rest}</p>
+                                </div>
+                                <div class="ae-vd__r">
+                                    {(hist.len() > 1).then(|| view! {
+                                        <div class="ae-hist" title="Answers citing you, run by run">
+                                            <span class="bf-k">{format!("last {} runs", hist.len())}</span>
+                                            <div>{hist.iter().map(|(when, h, t)| view! {
+                                                <i data-hit=(*h > 0).then_some("") style=format!("height:{}px", 4 + h * 22 / max_h) title=format!("{when}: {h} of {t}")></i>
+                                            }).collect_view()}</div>
+                                        </div>
+                                    })}
+                                    {ask_button("Ask again")}
+                                    <span class="bf-k">{format!("about ${:.2}", total as f64 * 0.0065)}</span>
+                                </div>
                             </div>
-                            <div class="yt-card">
-                                <h3>"Thinnest coverage" <span class="count">{open_qs}</span></h3>
-                                <p class="hint">
-                                    {if regulars.is_empty() {
-                                        "No site is cited in half the answers: the topic has no \
-                                         established source at all.".to_string()
-                                    } else {
-                                        format!(
-                                            "{} answer most of this topic. These are the questions \
-                                             they show up in least, so a page has the most room here.",
-                                            regulars.join(", ")
-                                        )
-                                    }}
-                                </p>
-                                <ul class="q-list">
-                                    {r.open_questions().iter().take(10).map(|a| view! {
-                                        <li>{a.question.clone()}</li>
-                                    }).collect_view()}
-                                </ul>
+                            <div class="ae-nums">
+                                <div><b data-hot=(hits == 0 && !domain.is_empty()).then_some("")>{format!("{hits} of {total}")}</b><span>"answers cite you"</span></div>
+                                <div><b>{board.len()}</b><span>"sites cited in total"</span></div>
+                                <div><b>{open_qs.len()}</b><span>"prompts the regulars skip: most room"</span></div>
+                                <div><b>{regulars.len()}</b><span title=regulars.join(", ")>{if regulars.is_empty() { "no site in half the answers".to_string() } else { format!("regulars: {}", regulars.join(", ")) }}</span></div>
+                            </div>
+                            <div class="ae-two">
+                                <div>
+                                    <h4>"Who Perplexity cites" <span>"answers citing the site"</span></h4>
+                                    <ol class="ae-lb">
+                                        {board.iter().take(10).enumerate().map(|(i, (d, n))| {
+                                            let mine = !domain.is_empty() && d == &domain;
+                                            view! {
+                                                <li data-you=mine.then_some("")>
+                                                    <span class="ae-n">{i + 1}</span>
+                                                    <a href=format!("https://{d}") target="_blank" rel="noreferrer">{d.clone()}</a>
+                                                    <span class="ae-b"><i style=format!("width:{:.0}%", *n as f64 / max_n as f64 * 100.0)></i></span>
+                                                    <b>{*n}</b>
+                                                </li>
+                                            }
+                                        }).collect_view()}
+                                        {(!domain.is_empty() && !board.iter().take(10).any(|(d, _)| d == &domain)).then(|| {
+                                            let n = board.iter().find(|(d, _)| d == &domain).map(|x| x.1).unwrap_or(0);
+                                            view! { <li data-you=""><span class="ae-n">"–"</span><span>{domain.clone()}</span><span class="ae-b"><i style=format!("width:{:.0}%", n as f64 / max_n as f64 * 100.0)></i></span><b>{n}</b></li> }
+                                        })}
+                                    </ol>
+                                </div>
+                                <div>
+                                    <h4>"Prompts" <span>"a square per cited site · orange is you · open one for the answer"</span></h4>
+                                    <ul class="ae-qs">
+                                        {answers.into_iter().map(|a| {
+                                            let q = a.question.clone();
+                                            let q_t = q.clone();
+                                            let q_o = q.clone();
+                                            let is_open = open_qs.contains(&q);
+                                            let answer = a.answer.clone();
+                                            let urls = a.urls.clone();
+                                            let squares: Vec<bool> = a.domains.iter().map(|d| !domain.is_empty() && d == &domain).collect();
+                                            let doms = a.domains.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+                                            let more = a.domains.len().saturating_sub(3);
+                                            view! {
+                                                <li>
+                                                    <button type="button" class="ae-q" aria-expanded=move || (open.get().as_deref() == Some(&q_t)).to_string()
+                                                        on:click=move |_| open.update(|o| *o = if o.as_deref() == Some(&q_o) { None } else { Some(q_o.clone()) })>
+                                                        <span class="ae-q__t"><span>{q.clone()}{is_open.then(|| view! { <i class="ae-tag">"open"</i> })}{a.cited_rank.map(|r| view! { <i class="ae-tag" data-you="">{format!("you #{r}")}</i> })}</span>
+                                                            <small>{if doms.is_empty() { "no sources cited".to_string() } else if more > 0 { format!("{doms} +{more}") } else { doms }}</small></span>
+                                                        <span class="ae-sq">{squares.into_iter().map(|y| view! { <i data-you=y.then_some("")></i> }).collect_view()}</span>
+                                                    </button>
+                                                    {
+                                                        let q_s = q.clone();
+                                                        move || (open.get().as_deref() == Some(&q_s)).then(|| view! {
+                                                            <div class="ae-ans">
+                                                                <p>{answer.clone()}</p>
+                                                                <ol>{urls.iter().map(|u| view! { <li><a href=u.clone() target="_blank" rel="noreferrer">{u.clone()}</a></li> }).collect_view()}</ol>
+                                                            </div>
+                                                        })
+                                                    }
+                                                </li>
+                                            }
+                                        }).collect_view()}
+                                    </ul>
+                                </div>
                             </div>
                         </div>
-                        <table class="intent-table">
-                            <thead><tr>
-                                <th>"Question"</th>
-                                <th class="num">"You"</th>
-                                <th>"Cited"</th>
-                            </tr></thead>
-                            <tbody>
-                                {r.answers.iter().map(|a| {
-                                    let q = a.question.clone();
-                                    let q_toggle = q.clone();
-                                    let q_open = q.clone();
-                                    let answer = a.answer.clone();
-                                    let urls = a.urls.clone();
-                                    let cited = a.cited;
-                                    let rank = a.cited_rank;
-                                    let doms = a.domains.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
-                                    view! {
-                                        <tr>
-                                            <td>
-                                                <button class="cluster-toggle" on:click=move |_| open.update(|o| {
-                                                    *o = if o.as_deref() == Some(&q_toggle) { None }
-                                                         else { Some(q_toggle.clone()) };
-                                                })>{q.clone()}</button>
-                                            </td>
-                                            <td class="num">
-                                                {match (cited, rank) {
-                                                    (true, Some(r)) => view! { <span class="tag tag-transactional">{format!("#{r}")}</span> }.into_any(),
-                                                    _ => view! { <span class="comp">"-"</span> }.into_any(),
-                                                }}
-                                            </td>
-                                            <td class="gap-url">{doms}</td>
-                                        </tr>
-                                        {move || (open.get().as_deref() == Some(&q_open)).then(|| view! {
-                                            <tr class="appetite-detail"><td colspan="3">
-                                                <div class="answer-text">{answer.clone()}</div>
-                                                <ul class="q-list">
-                                                    {urls.iter().map(|u| view! {
-                                                        <li><a href=u.clone() target="_blank" rel="noreferrer">{u.clone()}</a></li>
-                                                    }).collect_view()}
-                                                </ul>
-                                            </td></tr>
-                                        })}
-                                    }
-                                }).collect_view()}
-                            </tbody>
-                        </table>
-                        <p class="hint">{format!("Asked {} via {}.", r.created_at, r.model)}</p>
+
+                        // ---- C: matrix ----
+                        <div hidden=move || current() != 1>
+                            <div class="ae-mx-lg"><span><i data-k="1"></i>"cited first"</span><span><i data-k="2"></i>"cited"</span><span><i data-k="3"></i>"your site"</span><span><i></i>"not cited"</span></div>
+                            <div class="ae-mx">
+                                <table>
+                                    <thead><tr><th></th>{cols.iter().map(|d| view! { <th class="ae-mx__d" data-you=(d == &dom_m).then_some("")><span>{d.clone()}</span></th> }).collect_view()}</tr></thead>
+                                    <tbody>
+                                        {answers_m.iter().map(|a| view! {
+                                            <tr>
+                                                <td class="ae-mx__q" title=a.question.clone()>{a.question.clone()}</td>
+                                                {cols.iter().map(|d| {
+                                                    let pos = a.domains.iter().position(|x| x == d);
+                                                    let k = match pos { None => "", Some(_) if d == &dom_m => "3", Some(0) => "1", Some(_) => "2" };
+                                                    view! { <td class="ae-mx__c"><i data-k=k title=pos.map(|p| format!("{d}: source #{}", p + 1)).unwrap_or_default()></i></td> }
+                                                }).collect_view()}
+                                            </tr>
+                                        }).collect_view()}
+                                        <tr class="ae-mx__tot"><td>"cited in"</td>{cols.iter().map(|d| view! { <td class="ae-mx__c">{answers_m.iter().filter(|a| a.domains.contains(d)).count()}</td> }).collect_view()}</tr>
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
                     }
                 })}
             </Suspense>
@@ -5798,42 +6206,39 @@ fn YoutubeSection(id: String, keyword: String, phrases: Vec<String>) -> impl Int
         move || (id_for_status.clone(), run.version().get()),
         |(id, _)| youtube_status(id),
     );
+    let id_for_form = StoredValue::new(id.clone());
+    // the one button that asks Trends, set in the verdict card
+    let check_button = move |has: bool| view! {
+        <ActionForm action=run attr:class="yt2-form">
+            <input type="hidden" name="search_id" value=id_for_form.get_value()/>
+            <button type="submit" class="bf-btn" disabled=move || run.pending().get()>
+                {move || if run.pending().get() { "Asking Trends…" } else if has { "Check again" } else { "Check YouTube" }}
+            </button>
+        </ActionForm>
+        <span class="bf-k">"about $0.02"</span>
+    };
 
     view! {
-        <section class="youtube" id="youtube">
-            <h2>
-                "On YouTube " <span class="count">"Google Trends"</span>
-            </h2>
-            <p class="hint">
-                "YouTube publishes no search volume. Google Trends is the one first-party \
-                 signal of what people search there: an index, not a count. Enough to say \
-                 whether \""{keyword.clone()}"\" is a video topic, and which angles YouTube \
-                 itself relates to it. Two Trends calls, about $0.02."
-            </p>
-            <ActionForm action=run attr:class="youtube-form">
-                <input type="hidden" name="search_id" value=id.clone()/>
-                <Suspense fallback=|| ()>
-                    {move || {
-                        let has = status.get().and_then(|r| r.ok()).flatten().is_some();
-                        view! {
-                            <button type="submit" class="brief-submit" disabled=move || run.pending().get()>
-                                {move || if run.pending().get() { "Asking Trends...".to_string() }
-                                         else if has { "Check again".to_string() }
-                                         else { "Check YouTube".to_string() }}
-                            </button>
-                        }
-                    }}
-                </Suspense>
-            </ActionForm>
-            {move || run.value().get().and_then(|r| r.err()).map(|e| view! {
-                <p class="error">{e.to_string()}</p>
-            })}
+        <section class="youtube yt2" id="youtube">
             <Suspense fallback=|| ()>
-                {move || status.get().and_then(|r| r.ok()).flatten().map(|c| view! {
-                    <YoutubeCheckView check=c/>
-                })}
+                {move || match status.get().and_then(|r| r.ok()).flatten() {
+                    Some(c) => view! { <YoutubeCheckView check=c button=check_button(true).into_any()/> }.into_any(),
+                    None => view! {
+                        <div class="bf-card yt2-vd">
+                            <span class="bf-k yt2-vd__k">"YouTube · Google Trends"</span>
+                            <p>"Not checked yet. Is this a topic people would rather watch than read?"</p>
+                            <div class="yt2-acts">{check_button(false)}</div>
+                        </div>
+                    }.into_any(),
+                }}
             </Suspense>
+            {move || run.value().get().and_then(|r| r.err()).map(|e| view! { <p class="error">{plain_error(&e)}</p> })}
             <YoutubeAppetiteView id=id_for_appetite phrases=phrases/>
+            <details class="yt2-how">
+                <summary>"How this is measured"</summary>
+                <p>{format!("YouTube publishes no search volume. Google Trends is the one first-party signal of what people search there: an index, not a count, each line scaled to its own 100. Enough to say whether \"{keyword}\" is a video topic, and which angles YouTube itself relates to it.")}</p>
+                <p>"What gets watched: the views of the top ten videos YouTube ranks for each phrase. Audience and supply, not searches; most views come from recommendations. It says whether a video on the topic has anyone to watch it, and how fresh the videos serving them are."</p>
+            </details>
         </section>
     }
 }
@@ -5857,30 +6262,26 @@ fn YoutubeAppetiteView(id: String, phrases: Vec<String>) -> impl IntoView {
     let open = RwSignal::new(None::<String>);
 
     view! {
-        <div class="yt-appetite">
-            <h3>"What gets watched" <span class="count">{format!("seed + {} topics", n.saturating_sub(1))}</span></h3>
-            <p class="hint">
-                "The views of the top ten videos YouTube ranks for each phrase. Audience and \
-                 supply, not searches: most views come from recommendations. It says whether a \
-                 video on the topic has anyone to watch it, and how fresh the videos serving \
-                 them are. About $0.002 a phrase."
-            </p>
-            <ActionForm action=run attr:class="youtube-form">
-                <input type="hidden" name="search_id" value=id.clone()/>
-                <input type="hidden" name="phrases" value=phrases.join("\n")/>
-                <Suspense fallback=|| ()>
-                    {move || {
-                        let has = status.get().and_then(|r| r.ok()).is_some_and(|l| !l.is_empty());
-                        view! {
-                            <button type="submit" class="brief-submit" disabled=move || run.pending().get()>
-                                {move || if run.pending().get() { "Asking YouTube...".to_string() }
-                                         else if has { "Check again".to_string() }
-                                         else { format!("Check {n} phrases") }}
-                            </button>
-                        }
-                    }}
-                </Suspense>
-            </ActionForm>
+        <div class="yt-appetite bf-card yt2-watch">
+            <div class="yt2-watch__h">
+                <h3>"What gets watched" <span class="bf-k">{format!("views of the top 10 videos · seed + {} topics · about $0.002 a phrase", n.saturating_sub(1))}</span></h3>
+                <ActionForm action=run attr:class="yt2-form">
+                    <input type="hidden" name="search_id" value=id.clone()/>
+                    <input type="hidden" name="phrases" value=phrases.join("\n")/>
+                    <Suspense fallback=|| ()>
+                        {move || {
+                            let has = status.get().and_then(|r| r.ok()).is_some_and(|l| !l.is_empty());
+                            view! {
+                                <button type="submit" class="bf-btn" disabled=move || run.pending().get()>
+                                    {move || if run.pending().get() { "Asking YouTube…".to_string() }
+                                             else if has { "Check again".to_string() }
+                                             else { format!("Check {n} phrases") }}
+                                </button>
+                            }
+                        }}
+                    </Suspense>
+                </ActionForm>
+            </div>
             {move || run.value().get().and_then(|r| r.err()).map(|e| view! {
                 <p class="error">{e.to_string()}</p>
             })}
@@ -5943,14 +6344,7 @@ fn YoutubeAppetiteView(id: String, phrases: Vec<String>) -> impl IntoView {
                                         </tr>
                                         {move || (open.get().as_deref() == Some(&phrase_for_open)).then(|| view! {
                                             <tr class="appetite-detail"><td colspan="5">
-                                                <ul class="q-list">
-                                                    {top.iter().map(|v| view! {
-                                                        <li>
-                                                            <a href=v.url.clone() target="_blank" rel="noreferrer">{v.title.clone()}</a>
-                                                            <span class="vol">{format!("{} · {} · {}", v.channel, format_volume(v.views), v.age)}</span>
-                                                        </li>
-                                                    }).collect_view()}
-                                                </ul>
+                                                <VideoBoard videos=top.clone()/>
                                             </td></tr>
                                         })}
                                     }
@@ -5965,277 +6359,196 @@ fn YoutubeAppetiteView(id: String, phrases: Vec<String>) -> impl IntoView {
 }
 
 #[component]
-fn YoutubeCheckView(check: YoutubeCheck) -> impl IntoView {
+fn YoutubeCheckView(check: YoutubeCheck, button: AnyView) -> impl IntoView {
     let yt_mean = check.youtube_mean();
     let web_mean = check.web_mean();
-    let zero = check.youtube_zero_weeks();
-    let weeks = check.weekly.len();
-    let yt_q = check.youtube_quarter_change();
+    // a phrase YouTube never saw comes back with no weekly rows at all;
+    // count the year from the Google line then, every week silent
+    let weeks = check.weekly.len().max(check.weekly_web.len());
+    let zero = check.youtube_zero_weeks() + weeks - check.weekly.len();
     let web_q = check.web_quarter_change();
     let yt_vals: Vec<i64> = check.weekly.iter().map(|p| p.v).collect();
     let web_vals: Vec<i64> = check.weekly_web.iter().map(|p| p.v).collect();
 
     // Trends scales each property to its own 100, so the two means are not
-    // comparable as sizes. What they do tell is steadiness: a topic people
-    // search for every week scores a high mean; a topic that spikes and dies
-    // scores low with many silent weeks.
-    // The first live run scored "kredyt hipoteczny" mean 47 and the verdict
-    // said "every week of the year", while the chart under it showed a zero
-    // every other week. The mean is dragged up by the loud weeks; the count of
-    // silent weeks is what says how steady the interest is.
-    let verdict = if weeks == 0 {
-        "Trends returned nothing for this phrase.".to_string()
+    // comparable as sizes; the count of silent weeks says how steady it is.
+    let (lead, rest) = if weeks == 0 {
+        ("No data.", "Trends returned nothing for this phrase.".to_string())
     } else if zero == 0 {
-        "Searched on YouTube every week of the year. A video topic.".to_string()
+        ("A video topic.", "Searched on YouTube every week of the year.".to_string())
     } else if zero * 2 > weeks {
-        format!(
-            "Mostly silent on YouTube: {zero} of {weeks} weeks had no measurable searches. \
-             Not a video topic, or only around news."
-        )
+        ("Not a video topic.", format!("On YouTube {zero} of {weeks} weeks had no measurable searches; any interest comes around news."))
     } else {
-        format!(
-            "Searched on YouTube in {} of {weeks} weeks, in bursts. A video can work; the \
-             related queries below say which angle.",
-            weeks - zero
-        )
+        ("Searched in bursts.", format!("On YouTube in {} of {weeks} weeks. A video can work; the related queries say which angle.", weeks - zero))
     };
     let pct = |v: Option<i64>| match v {
-        Some(v) if v > 0 => format!("+{v}%"),
-        Some(v) => format!("{v}%"),
-        None => "n/a".to_string(),
+        Some(v) if v > 0 => format!("+{v}% last quarter"),
+        Some(v) => format!("{v}% last quarter"),
+        None => "no earlier quarter".to_string(),
     };
-    let breakout = |v: i64| {
-        if v >= 5000 {
-            "breakout".to_string()
-        } else {
-            format!("+{v}%")
-        }
+    let breakout = |v: i64| if v >= 5000 { "breakout".to_string() } else { format!("+{v}%") };
+    let top_rising = check.rising.first().cloned();
+    // both lines on one chart, each on its own 0..100 index
+    let line = |vals: &[i64]| -> String {
+        let n = (vals.len().max(2) - 1) as f64;
+        vals.iter().enumerate().map(|(i, v)| format!("{:.1},{:.1}", i as f64 / n * 520.0, 88.0 - (*v as f64 / 100.0) * 82.0)).collect::<Vec<_>>().join(" ")
     };
+    let (g_line, y_line) = (line(&web_vals), line(&yt_vals));
 
     view! {
-        <p class="advice-headline">{verdict}</p>
-        <div class="yt-grid">
-            <div class="yt-card">
-                <h3>"YouTube" <span class="count">"12 months"</span></h3>
-                <TrendChart values=yt_vals/>
-                <p class="hint">
-                    {format!("Mean index {yt_mean:.0}, last quarter {} vs the one before.", pct(yt_q))}
-                </p>
-            </div>
-            <div class="yt-card">
-                <h3>"Google search" <span class="count">"same weeks"</span></h3>
-                <TrendChart values=web_vals/>
-                <p class="hint">
-                    {format!("Mean index {web_mean:.0}, last quarter {} vs the one before.", pct(web_q))}
-                </p>
-            </div>
+        <div class="bf-card yt2-vd">
+            <span class="bf-k yt2-vd__k">{format!("YouTube · Google Trends · checked {}", check.checked_at)}</span>
+            <p><em>{lead}</em>" "{rest}</p>
+            <div class="yt2-acts">{button}</div>
+        </div>
+        <div class="bf-card yt2-nums">
+            <div><span>"YouTube interest"</span><b data-hot=(zero * 2 > weeks).then_some("")>{format!("{yt_mean:.0}")}</b><span>"mean index, of its 100"</span></div>
+            <div><span>"Google interest"</span><b>{format!("{web_mean:.0}")}</b><span>{pct(web_q)}</span></div>
+            <div><span>"Weeks searched on YouTube"</span><b>{format!("{} of {weeks}", weeks - zero)}</b><span>{if zero == 0 { "every week" } else if zero == weeks { "none measurable" } else { "the rest silent" }}</span></div>
+            <div><span>"Rising on YouTube"</span><b>{top_rising.as_ref().map(|q| breakout(q.value)).unwrap_or_else(|| "–".into())}</b>
+                <span title=top_rising.as_ref().map(|q| q.query.clone()).unwrap_or_default()>{top_rising.as_ref().map(|q| q.query.clone()).unwrap_or_else(|| "nothing grew markedly".into())}</span></div>
+        </div>
+        <div class="bf-card yt2-chart">
+            <h3>"Interest over 12 months" <span>"each line on its own index, 100 = its peak"</span></h3>
+            <div class="yt2-lg"><span><i class="g"></i>"Google"</span><span><i class="y"></i>"YouTube"</span></div>
+            <svg viewBox="0 0 520 92" preserveAspectRatio="none" aria-hidden="true">
+                <polyline points=g_line fill="none" stroke="var(--ink)" stroke-width="1.6" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
+                <polyline points=y_line fill="none" stroke="var(--accent)" stroke-width="2" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
+            </svg>
         </div>
         {(!check.top.is_empty() || !check.rising.is_empty()).then(|| view! {
-            <div class="yt-grid">
-                {(check.rising.is_empty() && !check.top.is_empty()).then(|| view! {
-                    <p class="hint yt-note">"Nothing rising: no related query grew markedly against last year."</p>
+            <div class="bf-card yt2-rel">
+                {(!check.top.is_empty()).then(|| view! {
+                    <span class="bf-k">"Also searched on YouTube"</span>
+                    {check.top.iter().map(|q| view! { <span class="yt2-chip">{q.query.clone()}<em>{q.value}</em></span> }).collect_view()}
                 })}
-                <div class="yt-card">
-                    <h3>"Top related on YouTube" <span class="count">{check.top.len()}</span></h3>
-                    <p class="hint">"What YouTube searchers of this topic also search, loudest first. Index 100 is the loudest."</p>
-                    <ul class="q-list">
-                        {check.top.iter().map(|q| view! {
-                            <li>{q.query.clone()} <span class="vol">{format!("{}", q.value)}</span></li>
-                        }).collect_view()}
-                    </ul>
-                </div>
                 {(!check.rising.is_empty()).then(|| view! {
-                <div class="yt-card">
-                    <h3>"Rising on YouTube" <span class="count">{check.rising.len()}</span></h3>
-                    <p class="hint">"Growing fastest against last year. Breakout means it barely existed then."</p>
-                    <ul class="q-list">
-                        {check.rising.iter().map(|q| view! {
-                            <li>{q.query.clone()} <span class="vol rising">{breakout(q.value)}</span></li>
-                        }).collect_view()}
-                    </ul>
-                </div>
+                    <span class="bf-k">"Rising"</span>
+                    {check.rising.iter().map(|q| view! { <span class="yt2-chip" data-up="">{q.query.clone()}<em>{breakout(q.value)}</em></span> }).collect_view()}
                 })}
             </div>
         })}
-        <p class="hint">{format!("Checked {}.", check.checked_at)}</p>
     }
 }
 
-/// A wider sparkline for a whole year of weekly index values.
+/// The phrases grouped into topics, and which engine each topic lives on.
 #[component]
-fn TrendChart(values: Vec<i64>) -> impl IntoView {
-    if values.len() < 2 {
-        return view! { <p class="empty">"no data"</p> }.into_any();
+fn EngineTopics(o: SourceOverlap) -> impl IntoView {
+    let seed = o.keyword.clone();
+    // phrase -> bucket: "all", or the one engine that offers it
+    let mut bucket: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut items: Vec<Suggestion> = Vec::new();
+    for s in o.shared.iter().filter(|s| !crate::domain::is_noise(&seed, s)) {
+        bucket.insert(s.text.to_lowercase(), "all".into());
+        items.push(s.clone());
     }
-    let w = 320.0;
-    let h = 64.0;
-    let n = (values.len() - 1) as f64;
-    let points: String = values
-        .iter()
-        .enumerate()
-        .map(|(i, v)| {
-            let x = i as f64 / n * w;
-            let y = h - (*v as f64 / 100.0) * (h - 4.0) - 2.0;
-            format!("{x:.1},{y:.1}")
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
-    let area = format!("0,{h} {points} {w},{h}");
-    view! {
-        <svg class="trend-chart" viewBox=format!("0 0 {w} {h}") width="100%" height=h aria-hidden="true"
-             preserveAspectRatio="none">
-            <polygon points=area fill="var(--accent-soft)"/>
-            <polyline points=points fill="none" stroke="var(--accent)" stroke-width="1.5"
-                      stroke-linejoin="round" stroke-linecap="round"/>
-        </svg>
+    for (k, v) in &o.only {
+        for s in v.iter().filter(|s| !crate::domain::is_noise(&seed, s)) {
+            bucket.insert(s.text.to_lowercase(), k.clone());
+            items.push(s.clone());
+        }
     }
-    .into_any()
-}
-
-/// Compare topics on YouTube, optionally scaled to real numbers.
-#[component]
-fn YoutubePage() -> impl IntoView {
-    let run = ServerAction::<YoutubeCompareRun>::new();
-    let history = Resource::new(move || run.version().get(), |_| list_youtube_compares());
-
-    view! {
-        <section class="hero">
-            <h1>"Topics on YouTube"</h1>
-            <p class="sub">
-                "Which of these deserves a video. Google Trends ranks up to five topics by \
-                 YouTube searches, relative to the loudest, next to the same ranking on \
-                 Google search and Google's real monthly volume. A topic high on YouTube \
-                 and low on Google is one people would rather watch than read."
-            </p>
-        </section>
-        <ActionForm action=run attr:class="youtube-compare-form">
-            <textarea name="topics" rows="5" class="topics-input"
-                      placeholder="one topic per line, up to five\nkredyt hipoteczny\njak inwestować\nobligacje skarbowe"></textarea>
-            <div class="yt-anchor">
-                // Polish topics went to the US market on the first live run
-                // because the first option won by default, and the numbers
-                // came back plausible-looking and wrong. Default to the same
-                // market as the last comparison, or Poland.
-                <select name="market" class="sort-select" aria-label="Market">
-                    {MARKETS.iter().map(|m| view! {
-                        <option value=format!("{}-{}", m.language, m.country)
-                                selected=m.country == "pl">{m.label}</option>
-                    }).collect_view()}
-                </select>
-                <button type="submit" class="brief-submit" disabled=move || run.pending().get()>
-                    {move || if run.pending().get() { "Asking Trends and Google Ads, about 30 s..." } else { "Compare on YouTube" }}
-                </button>
-                <span class="hint">"about $0.10: two Trends calls and Google volume"</span>
-            </div>
-            // The first version asked for "its monthly YouTube searches" as if
-            // that were a number one could look up. It is not: YouTube Studio
-            // shows low/medium/high, Google Ads counts Google, no API sells a
-            // measured one. So the anchor is folded away and says so.
-            <details class="yt-advanced">
-                <summary>"Scale to real numbers (if you have one)"</summary>
-                <p class="hint">
-                    "Nobody publishes monthly YouTube searches for a phrase. If you have a \
-                     figure for one of these topics from somewhere you trust (a paid tool's \
-                     estimate, an agency report), enter it and the other topics scale to it. \
-                     Every estimate then inherits that figure's error. Leave empty for a \
-                     ranking, which is what Trends actually measures."
-                </p>
-                <div class="yt-anchor">
-                    <input type="text" name="anchor" class="domain-input" placeholder="one of the topics above" autocomplete="off"/>
-                    <input type="number" name="anchor_volume" class="domain-input num-input" min="1"
-                           placeholder="its monthly YouTube searches"/>
-                </div>
-            </details>
-        </ActionForm>
-        {move || run.value().get().and_then(|r| r.err()).map(|e| view! {
-            <p class="error">{e.to_string()}</p>
-        })}
-        <Transition fallback=|| ()>
-            {move || history.get().and_then(|r| r.ok()).filter(|l| !l.is_empty()).map(|runs| view! {
-                {runs.into_iter().map(|c| {
-                    let has_est = c.rows.iter().any(|r| r.estimate.is_some());
-                    let names: Vec<String> = c.rows.iter().map(|r| r.keyword.clone()).collect();
-                    let anchor_note = match (&c.anchor, c.anchor_volume) {
-                        (Some(a), Some(v)) if has_est => format!("Scaled to {a} = {} YouTube searches a month.", format_volume(v)),
-                        (Some(a), Some(_)) => format!("{a} had no YouTube signal, so nothing could be scaled to it."),
-                        _ => "Relative index, not search counts.".to_string(),
-                    };
-                    view! {
-                        <section class="brief-block gap-run">
-                            <h2>
-                                {names.join(" · ")}
-                                <span class="count">{format!(" {} / {}", c.country.to_uppercase(), c.language.to_uppercase())}</span>
-                            </h2>
-                            <p class="hint">{anchor_note} " " {c.created_at.clone()}</p>
-                            <table class="intent-table">
-                                <thead><tr>
-                                    <th>"Topic"</th>
-                                    <th class="num">"YouTube index"</th>
-                                    <th class="num">"Google index"</th>
-                                    <th class="num">"Google searches / month"</th>
-                                    {has_est.then(|| view! { <th class="num">"Est. YouTube / month"</th> })}
-                                    <th>"Where it lives"</th>
-                                </tr></thead>
-                                <tbody>
-                                    {c.rows.iter().map(|r| {
-                                        // Same set, same weeks, but each property has its
-                                        // own 100, so only the ratio between the two says
-                                        // something: high YouTube, low Google is a topic
-                                        // people would rather watch than read.
-                                        let lean = if r.youtube < 1.0 && r.web < 1.0 { "neither" }
-                                            else if r.youtube >= r.web * 1.5 { "watched more than read" }
-                                            else if r.web >= r.youtube * 1.5 { "read more than watched" }
-                                            else { "both" };
-                                        view! {
-                                            <tr>
-                                                <td>{r.keyword.clone()}</td>
-                                                <td class="num">{format!("{:.1}", r.youtube)}</td>
-                                                <td class="num">{format!("{:.1}", r.web)}</td>
-                                                <td class="num">{r.google_volume.map(format_volume).unwrap_or_default()}</td>
-                                                {has_est.then(|| view! {
-                                                    <td class="num">{r.estimate.map(format_volume).unwrap_or_default()}</td>
-                                                })}
-                                                <td>{lean}</td>
-                                            </tr>
-                                        }
-                                    }).collect_view()}
-                                </tbody>
-                            </table>
-                        </section>
-                    }
+    let mut keys: Vec<String> = vec!["all".into()];
+    keys.extend(o.only.iter().map(|x| x.0.clone()));
+    let mut clusters: Vec<crate::aeo::Cluster> = crate::aeo::cluster(&seed, &items).into_iter().filter(|c| c.len() >= 3).collect();
+    clusters.sort_by_key(|c| std::cmp::Reverse(c.len()));
+    clusters.truncate(10);
+    let label = |k: &str| if k == "all" { "every engine".to_string() } else { Source::parse(k).label().to_string() };
+    let rows: Vec<(String, usize, i64, Vec<(String, usize)>, String)> = clusters.iter().map(|c| {
+        let counts: Vec<(String, usize)> = keys.iter().map(|k| (k.clone(), c.phrases.iter().filter(|p| bucket.get(&p.text.to_lowercase()) == Some(k)).count())).collect();
+        let n = c.len().max(1);
+        let top = counts.iter().max_by_key(|x| x.1).cloned().unwrap_or_default();
+        let lean = if top.1 * 10 >= n * 6 { format!("mostly {}", label(&top.0)) } else { "spread across engines".to_string() };
+        (c.label.clone(), c.len(), c.volume, counts, lean)
+    }).collect();
+    let keys_l = keys.clone();
+    (!rows.is_empty()).then(|| view! {
+        <div class="ov2-sec">
+            <h3 class="ov2-h">"Topics by engine" <span class="bf-k">"the same phrases grouped into topics: where each topic is searched"</span></h3>
+            <div class="ov2-lg">{keys_l.iter().map(|k| view! { <span><i data-k=k.clone()></i>{label(k)}</span> }).collect_view()}</div>
+            <div class="ov2-tt">
+                {rows.into_iter().map(|(name, n, vol, counts, lean)| view! {
+                    <div class="ov2-tr">
+                        <span class="ov2-tn" title=name.clone()><b>{name.clone()}</b><small>{format!("{n} phrases{}", if vol > 0 { format!(" · {} / mo", format_volume(vol)) } else { String::new() })}</small></span>
+                        <span class="ov2-sb">{counts.into_iter().filter(|c| c.1 > 0).map(|(k, c)| view! { <i data-k=k style=format!("flex:{c} 1 0") title=format!("{c}")></i> }).collect_view()}</span>
+                        <span class="ov2-lean">{lean}</span>
+                    </div>
                 }).collect_view()}
+            </div>
+        </div>
+    })
+}
+
+/// What changed on each engine since its previous run, and which new
+/// phrases are now offered everywhere: topics that are spreading.
+#[component]
+fn EngineChangeView(id: String, shared: Vec<String>) -> impl IntoView {
+    let data = Resource::new(move || id.clone(), engines_change);
+    view! {
+        <Suspense fallback=|| ()>
+            {move || data.get().and_then(|r| r.ok()).filter(|v| !v.is_empty()).map(|v| {
+                let spread: Vec<String> = v.iter().flat_map(|c| c.added.iter().map(|a| a.0.clone()))
+                    .filter(|t| shared.iter().any(|s| s.eq_ignore_ascii_case(t))).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+                view! {
+                    <div class="ov2-sec">
+                        <h3 class="ov2-h">"Since the last runs" <span class="bf-k">"new suggestions per engine, noise set aside"</span></h3>
+                        {(!spread.is_empty()).then(|| view! {
+                            <p class="ov2-spread"><em>{format!("{} new on all engines:", spread.len())}</em>" "{spread.iter().take(8).cloned().collect::<Vec<_>>().join(", ")}</p>
+                        })}
+                        <div class="ov2-ch">
+                            {v.into_iter().map(|c| view! {
+                                <div class="ov2-o">
+                                    <h4>{Source::parse(&c.source).label()}<span class="bf-k">{format!(" · vs {}", c.since)}</span></h4>
+                                    <p>{format!("{} new, {} gone", c.added.len(), c.removed)}</p>
+                                    <ul>{c.added.iter().take(6).map(|(t, vol)| view! {
+                                        <li><label><input type="checkbox" class="pick" value=t.clone()/><span>{t.clone()}</span><em>{vol.filter(|x| *x > 0).map(format_volume).unwrap_or_default()}</em></label></li>
+                                    }).collect_view()}</ul>
+                                    {(c.added.is_empty()).then(|| view! { <p class="bf-k">"No new phrases."</p> })}
+                                </div>
+                            }).collect_view()}
+                        </div>
+                    </div>
+                }
             })}
-        </Transition>
+        </Suspense>
     }
 }
 
 #[component]
-fn OverlapList(items: Vec<Suggestion>) -> impl IntoView {
+fn OverlapList(items: Vec<Suggestion>, seed: String) -> impl IntoView {
     const PREVIEW: usize = 12;
     let open = RwSignal::new(false);
-    let total = items.len();
+    let show_noise = RwSignal::new(false);
+    // noise last and hidden until asked for: letter completions are not topics
+    let (real, noise): (Vec<Suggestion>, Vec<Suggestion>) = items.into_iter().partition(|s| !crate::domain::is_noise(&seed, s));
+    let total = real.len();
+    let n_noise = noise.len();
+    let row = |s: Suggestion, hidden: Box<dyn Fn() -> bool + Send + Sync>, noisy: bool| {
+        let vol = s.search_volume.filter(|v| *v > 0).map(|v| view! { <span class="vol">{format_volume(v)}</span> });
+        view! {
+            <li class:hidden-item=hidden data-noise=noisy.then_some("")>
+                <label class="ov2-row"><input type="checkbox" class="pick" value=s.text.clone() aria-label=format!("Brief {}", s.text)/><span>{s.text.clone()}</span></label>
+                {vol}
+            </li>
+        }
+    };
     view! {
         <ul class="q-list">
-            {items.into_iter().enumerate().map(|(i, s)| {
-                let vol = s.search_volume.map(|v| view! {
-                    <span class="vol">{format_volume(v)}</span>
-                });
-                let bing = s.bing_volume.map(|v| view! {
-                    <span class="vol bing" title="on Bing">{format!("{} Bing", format_volume(v))}</span>
-                });
-                view! {
-                    <li class:hidden-item=move || { i >= PREVIEW && !open.get() }>
-                        {s.text.clone()} {vol} {bing}
-                    </li>
-                }
-            }).collect_view()}
+            {real.into_iter().enumerate().map(|(i, s)| row(s, Box::new(move || i >= PREVIEW && !open.get()), false)).collect_view()}
+            {noise.into_iter().map(|s| row(s, Box::new(move || !show_noise.get()), true)).collect_view()}
         </ul>
-        {(total > PREVIEW).then(|| view! {
-            <button class="expand" on:click=move |_| open.update(|o| *o = !*o)>
-                {move || if open.get() { "Show less".to_string() }
-                         else { format!("+{} more", total - PREVIEW) }}
-            </button>
-        })}
+        <div class="ov2-more">
+            {(total > PREVIEW).then(|| view! {
+                <button class="expand" on:click=move |_| open.update(|o| *o = !*o)>
+                    {move || if open.get() { "Show less".to_string() } else { format!("+{} more", total - PREVIEW) }}
+                </button>
+            })}
+            {(n_noise > 0).then(|| view! {
+                <button class="ov2-noise" title="Completions of single letters with no measured searches" on:click=move |_| show_noise.update(|v| *v = !*v)>
+                    {move || if show_noise.get() { "Hide noise".to_string() } else { format!("+{n_noise} noise") }}
+                </button>
+            })}
+        </div>
     }
 }
 
@@ -6306,6 +6619,191 @@ fn ChangeList(title: &'static str, items: Vec<Suggestion>, kind: &'static str) -
     }
 }
 
+/// Colours for the kinds of question, biggest first: the accent, its lighter
+/// steps, then ink fading to grey
+const DONUT: [&str; 10] = ["#ff5a3c", "#ff8a6e", "#ffb7a5", "#1d1d1f", "#4a4a4f", "#6f6f74", "#929297", "#b3b3b7", "#cfcfd2", "#e3e3e5"];
+
+/// One kind of question per segment of a ring, its length the share of the
+/// questions. The middle names the kind under the pointer (or the biggest);
+/// the list under it opens each kind to its questions, several at once.
+#[component]
+fn QuestionDonut(groups: Vec<ModifierGroup>, pick: RwSignal<Option<String>>) -> impl IntoView {
+    let total: usize = groups.iter().map(|(_, v)| v.len()).sum::<usize>().max(1);
+    let n = groups.len();
+    let focus = RwSignal::new(None::<usize>);
+    let open = RwSignal::new(Vec::<usize>::new());
+    let names = StoredValue::new(groups.iter().map(|(m, _)| m.clone()).collect::<Vec<_>>());
+    // opening a kind also filters the phrase table to it
+    let toggle = move |i: usize| {
+        let opening = !open.with_untracked(|o| o.contains(&i));
+        open.update(|o| if let Some(p) = o.iter().position(|x| *x == i) { o.remove(p); } else { o.push(i); });
+        if opening {
+            pick.set(names.with_value(|n| n.get(i).cloned()));
+        }
+    };
+    let color = move |i: usize| DONUT[i.min(DONUT.len() - 1)];
+    // arcs: a small gap between segments, round ends
+    let (cx, cy, r) = (130.0_f64, 130.0_f64, 104.0_f64);
+    let gap = if n > 1 { 2.6_f64.to_radians() } else { 0.0 };
+    let mut start = -std::f64::consts::FRAC_PI_2;
+    let arcs: Vec<(usize, String)> = groups
+        .iter()
+        .enumerate()
+        .map(|(i, (_, v))| {
+            let sweep = (v.len() as f64 / total as f64) * std::f64::consts::TAU;
+            let a0 = start + gap / 2.0;
+            let a1 = (start + sweep - gap / 2.0).max(a0 + 0.001);
+            start += sweep;
+            let (x0, y0) = (cx + r * a0.cos(), cy + r * a0.sin());
+            let (x1, y1) = (cx + r * a1.cos(), cy + r * a1.sin());
+            let large = if a1 - a0 > std::f64::consts::PI { 1 } else { 0 };
+            (i, format!("M {x0:.2} {y0:.2} A {r} {r} 0 {large} 1 {x1:.2} {y1:.2}"))
+        })
+        .collect();
+    let info = StoredValue::new(groups.iter().map(|(m, v)| (m.clone(), v.len())).collect::<Vec<_>>());
+    let lists = StoredValue::new(groups);
+    let shown = move || focus.get().or_else(|| open.with(|o| o.last().copied())).unwrap_or(0);
+    view! {
+        <div class="qd">
+            <svg class="qd-ring" viewBox="0 0 260 260" role="img" aria-label="Questions by kind">
+                {arcs.into_iter().map(|(i, d)| view! {
+                    <path d=d class="qd-seg" stroke=color(i) data-dim=move || (focus.get().is_some_and(|f| f != i)).then_some("")
+                        on:mouseenter=move |_| focus.set(Some(i)) on:mouseleave=move |_| focus.set(None) on:click=move |_| toggle(i)>
+                        <title>{info.with_value(|v| format!("{} · {}", v[i].0, v[i].1))}</title>
+                    </path>
+                }).collect_view()}
+                {move || {
+                    let i = shown();
+                    let (name, k) = info.with_value(|v| v.get(i).cloned().unwrap_or_default());
+                    let pct = (k as f64 / total as f64 * 100.0).round();
+                    view! {
+                        <text x="130" y="112" class="qd-c__k">{capitalise(&name)}</text>
+                        <text x="130" y="146" class="qd-c__n">{k}</text>
+                        <text x="130" y="170" class="qd-c__s">{format!("{pct:.0}% of questions")}</text>
+                    }
+                }}
+            </svg>
+            <div class="qd-list">
+                {info.with_value(|v| v.clone()).into_iter().enumerate().map(|(i, (m, k))| {
+                    let pct = (k as f64 / total as f64 * 100.0).round();
+                    view! {
+                        <button type="button" class="qd-row" aria-expanded=move || open.with(|o| o.contains(&i)).to_string()
+                            data-focus=move || (focus.get() == Some(i)).then_some("")
+                            on:mouseenter=move |_| focus.set(Some(i)) on:mouseleave=move |_| focus.set(None) on:click=move |_| toggle(i)>
+                            <i class="qd-dot" style=format!("background:{}", color(i))></i>
+                            <span class="qd-name">{capitalise(&m)}</span>
+                            <span class="qd-k">{k}</span>
+                            <span class="qd-pct">{format!("{pct:.0}%")}</span>
+                            <svg class="qd-chev" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                        </button>
+                        {move || open.with(|o| o.contains(&i)).then(|| view! {
+                            <ul class="qd-qs">
+                                {lists.with_value(|l| l[i].1.iter().map(|s| view! {
+                                    <li><span>{s.text.clone()}</span><em>{s.search_volume.map(format_volume).unwrap_or_default()}</em></li>
+                                }).collect_view())}
+                            </ul>
+                        })}
+                    }
+                }).collect_view()}
+            </div>
+        </div>
+    }
+}
+
+/// The groups of one category without the wheel: a tree in box-drawing
+/// characters, as the home page draws its map, or a ranking of the modifiers.
+/// The three most searched phrases are set in orange; each branch shows its
+/// strongest three and opens for the rest.
+#[component]
+fn QuestionViews(groups: Vec<ModifierGroup>, mode: usize, pick: RwSignal<Option<String>>) -> impl IntoView {
+    let ranking = mode == 1;
+    let mut gs = groups;
+    for (_, v) in gs.iter_mut() {
+        v.sort_by_key(|s| std::cmp::Reverse(s.search_volume.unwrap_or(0)));
+    }
+    gs.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
+    let mut vols: Vec<i64> = gs.iter().flat_map(|(_, v)| v.iter().filter_map(|s| s.search_volume)).collect();
+    vols.sort_unstable_by(|a, b| b.cmp(a));
+    let hot_from = vols.get(2).copied().unwrap_or(i64::MAX).max(1);
+    let is_hot = move |s: &Suggestion| s.search_volume.is_some_and(|v| v >= hot_from);
+    let open = RwSignal::new(Vec::<String>::new());
+    let max_n = gs.iter().map(|(_, v)| v.len()).max().unwrap_or(1).max(1);
+    let n_groups = gs.len();
+    if mode == 2 {
+        return view! { <QuestionDonut groups=gs pick=pick/> }.into_any();
+    }
+    if ranking {
+        return view! {
+            <div class="qv-rank">
+                {gs.into_iter().map(|(m, v)| {
+                    let n = v.len();
+                    let key = m.clone();
+                    let key2 = m.clone();
+                    let width = format!("width:{:.0}%", n as f64 / max_n as f64 * 100.0);
+                    let chips = StoredValue::new(v);
+                    view! {
+                        <div class="qv-r">
+                            <button type="button" class="qv-r__m" title="Show these in the table" on:click={ let m = m.clone(); move |_| pick.set(Some(m.clone())) }>{m.clone()}</button>
+                            <span class="qv-r__bar"><i style=width></i></span>
+                            <span class="qv-r__n">{n}</span>
+                            <span class="qv-r__q">
+                                {move || {
+                                    let all = open.with(|o| o.contains(&key));
+                                    chips.with_value(|v| v.iter().take(if all { v.len() } else { 2 }).map(|s| view! {
+                                        <span class="qv-chip" data-hot=is_hot(s).then_some("")>{s.text.clone()}
+                                            {s.search_volume.map(|x| view! { <em>{format_volume(x)}</em> })}</span>
+                                    }).collect_view())
+                                }}
+                                {(n > 2).then(|| view! {
+                                    <button type="button" class="qv-more" on:click=move |_| open.update(|o| if let Some(i) = o.iter().position(|x| *x == key2) { o.remove(i); } else { o.push(key2.clone()); })>
+                                        {move || if open.with(|o| o.contains(&m)) { "less".to_string() } else { format!("+{}", n - 2) }}
+                                    </button>
+                                })}
+                            </span>
+                        </div>
+                    }
+                }).collect_view()}
+            </div>
+        }.into_any();
+    }
+    view! {
+        <div class="qv-tree" role="tree">
+            {gs.into_iter().enumerate().map(|(gi, (m, v))| {
+                let last = gi + 1 == n_groups;
+                let n = v.len();
+                let key = m.clone();
+                let key2 = m.clone();
+                let rows = StoredValue::new(v);
+                let stem = if last { "    " } else { "│   " };
+                view! {
+                    <div class="qv-l qv-l--m" role="treeitem"><span class="qv-g">{if last { "└── " } else { "├── " }}</span><button type="button" class="qv-kind" title="Show these in the table" on:click={ let m = m.clone(); move |_| pick.set(Some(m.clone())) }>{m.clone()}</button>" "<span class="qv-n">{n}</span></div>
+                    {move || {
+                        let all = open.with(|o| o.contains(&key));
+                        let shown = if all { n } else { n.min(3) };
+                        rows.with_value(|v| v.iter().take(shown).enumerate().map(|(i, s)| {
+                            let end = i + 1 == shown && n <= shown;
+                            view! {
+                                <div class="qv-l" data-hot=is_hot(s).then_some("")>
+                                    <span class="qv-g">{stem}{if end { "└─ " } else { "├─ " }}</span>
+                                    <span class="qv-t">{s.text.clone()}</span>
+                                    <span class="qv-v">{s.search_volume.map(format_volume).unwrap_or_default()}</span>
+                                </div>
+                            }
+                        }).collect_view())
+                    }}
+                    {(n > 3).then(|| view! {
+                        <div class="qv-l"><span class="qv-g">{stem}"└─ "</span>
+                            <button type="button" class="qv-more" on:click=move |_| open.update(|o| if let Some(i) = o.iter().position(|x| *x == key2) { o.remove(i); } else { o.push(key2.clone()); })>
+                                {move || if open.with(|o| o.contains(&m)) { "show less".to_string() } else { format!("+{} more", n - 3) }}
+                            </button>
+                        </div>
+                    })}
+                }
+            }).collect_view()}
+        </div>
+    }.into_any()
+}
+
 #[component]
 fn CategoryBlock(
     cat: Category,
@@ -6319,10 +6817,7 @@ fn CategoryBlock(
     // one result page ~21 screens tall. Show the strongest few per modifier and
     // let the reader open the rest.
     let expanded = RwSignal::new(false);
-    let hidden: usize = gs
-        .iter()
-        .map(|(_, v)| v.len().saturating_sub(PREVIEW_PER_MODIFIER))
-        .sum();
+
 
     // Three facts under the wheel, so the chart says something before the
     // reader has to hover it.
@@ -6366,7 +6861,96 @@ fn CategoryBlock(
         .any(|s| s.competition.is_some());
     let table_id = format!("phrases-{}", cat.label().to_lowercase());
     let table_controls = table_id.clone();
+    let table_controls2 = StoredValue::new(table_id.clone());
+    // The table: every phrase of the category, sortable and filterable. Rows
+    // stay in the page when filtered out (only hidden), so ticks survive.
+    let table_open = RwSignal::new(false);
+    let query = RwSignal::new(String::new());
+    let pick = RwSignal::new(None::<String>);
+    // (column, descending): 0 group, 1 phrase, 2 Google, 3 Bing, 4 CPC, 5 competition
+    let sort = RwSignal::new((2usize, true));
+    let kinds: Vec<(String, usize)> = gs.iter().map(|(m, v)| (m.clone(), v.len())).collect();
+    let rows = StoredValue::new(gs.iter().flat_map(|(_, v)| v.iter().cloned()).collect::<Vec<Suggestion>>());
+    let mut cols: Vec<(usize, &'static str, bool)> = vec![(0, "Group", false), (1, "Keyword phrase", false)];
+    if has_volume { cols.push((2, "Google / month", true)); }
+    if has_bing { cols.push((3, "Bing / month", true)); }
+    if has_cpc { cols.push((4, "CPC (USD)", true)); }
+    if has_competition { cols.push((5, "Paid competition (0–100)", true)); }
+    let order = Memo::new(move |_| {
+        let (key, desc) = sort.get();
+        rows.with_value(|r| {
+            let mut idx: Vec<usize> = (0..r.len()).collect();
+            idx.sort_by(|&a, &b| {
+                let (x, y) = (&r[a], &r[b]);
+                let o = match key {
+                    0 => x.modifier.cmp(&y.modifier),
+                    1 => x.text.cmp(&y.text),
+                    2 => x.search_volume.unwrap_or(-1).cmp(&y.search_volume.unwrap_or(-1)),
+                    3 => x.bing_volume.unwrap_or(-1).cmp(&y.bing_volume.unwrap_or(-1)),
+                    4 => x.cpc.unwrap_or(-1.0).total_cmp(&y.cpc.unwrap_or(-1.0)),
+                    _ => x.competition.unwrap_or(-1).cmp(&y.competition.unwrap_or(-1)),
+                };
+                if desc { o.reverse() } else { o }
+            });
+            idx
+        })
+    });
+    let matches = move |s: &Suggestion, q: &str, k: &Option<String>| {
+        (q.is_empty() || s.text.to_lowercase().contains(q)) && k.as_ref().is_none_or(|m| s.modifier.eq_ignore_ascii_case(m))
+    };
+    let matching_n = Memo::new(move |_| {
+        let q = query.get().trim().to_lowercase();
+        let k = pick.get();
+        rows.with_value(|r| r.iter().filter(|s| matches(s, &q, &k)).count())
+    });
+    // which rows show: those that match, in sort order, the first few unless expanded
+    let visible = Memo::new(move |_| {
+        let q = query.get().trim().to_lowercase();
+        let k = pick.get();
+        let all = expanded.get();
+        let ord = order.get();
+        rows.with_value(|r| {
+            let mut v = vec![false; r.len()];
+            let mut shown = 0usize;
+            for i in ord {
+                if matches(&r[i], &q, &k) && (all || shown < TABLE_PREVIEW) {
+                    v[i] = true;
+                    shown += 1;
+                }
+            }
+            v
+        })
+    });
+    // picking a kind anywhere opens the table on it
+    Effect::new(move |_| {
+        if pick.get().is_some() {
+            table_open.set(true);
+        }
+    });
 
+    // How the groups are drawn: a tree (as on the home page), a ranking of
+    // the modifiers, or the wheel. Remembered per browser.
+    // 2 = donut (the main view), 0 = tree; ranking (1) and wheel (3) are off
+    let mode = RwSignal::new(2usize);
+    #[cfg(feature = "hydrate")]
+    Effect::new(move |_| {
+        let stored = web_sys::window()
+            .and_then(|w| w.local_storage().ok().flatten())
+            .and_then(|s| s.get_item("atp.qview").ok().flatten())
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|v| *v == 0 || *v == 2);
+        if let Some(v) = stored {
+            mode.set(v);
+        }
+    });
+    let set_mode = move |v: usize| {
+        mode.set(v);
+        #[cfg(feature = "hydrate")]
+        if let Some(s) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+            let _ = s.set_item("atp.qview", &v.to_string());
+        }
+    };
+    let view_groups = StoredValue::new(gs.clone());
     let wheel_ref = NodeRef::<leptos::html::Div>::new();
     let chart_ready = RwSignal::new(false);
     let chart_failed = RwSignal::new(false);
@@ -6378,7 +6962,7 @@ fn CategoryBlock(
     #[cfg(feature = "hydrate")]
     Effect::new(move |_| {
         chart_attempt.track();
-        let active = active_tab.get() == index;
+        let active = active_tab.get() == index && mode.get() == 3;
         let generation = chart_generation.get_untracked().wrapping_add(1);
         chart_generation.set(generation);
         chart_ready.set(false);
@@ -6457,14 +7041,21 @@ fn CategoryBlock(
                  tabindex="0" hidden=move || active_tab.get() != index>
             <h2>
                 {cat.label()} <span class="count">{format!("{total}")}</span>
-                <button class="png" on:click=save_png disabled=move || !chart_ready.get()
+                <span class="qv-modes" role="group" aria-label="Show as">
+                    {[(2usize, "Donut"), (0, "Tree")].into_iter().map(|(i, l)| view! {
+                        <button type="button" class="qv-mode" aria-pressed=move || (mode.get() == i).to_string()
+                            on:click=move |_| set_mode(i)>{l}</button>
+                    }).collect_view()}
+                </span>
+                <button class="png" on:click=save_png disabled=move || !chart_ready.get() hidden=move || mode.get() != 3
                         title="Download this wheel as PNG">
                     "PNG"
                 </button>
             </h2>
             <div class="wheel-body">
             <div class="wheel-chart">
-                <div class="wheel-stage" aria-busy=move || (!chart_ready.get() && !chart_failed.get()).to_string()>
+                {move || (mode.get() != 3).then(|| view! { <QuestionViews groups=view_groups.get_value() mode=mode.get() pick=pick/> })}
+                <div class="wheel-stage" hidden=move || mode.get() != 3 aria-busy=move || (!chart_ready.get() && !chart_failed.get()).to_string()>
                     <div class="chart-loading" role="status" aria-live="polite"
                          hidden=move || chart_ready.get() || chart_failed.get()>
                         <span class="spinner" aria-hidden="true"></span>
@@ -6479,8 +7070,10 @@ fn CategoryBlock(
                         }>"Retry chart"</button>
                     </div>
                     <div node_ref=wheel_ref class="wheel-content" class:chart-ready=move || chart_ready.get()>
-                        <For each=move || vec![chart_attempt.get()] key=|attempt| *attempt
-                             children=move |_| view! { <Wheel groups=chart_groups.get_value()/> }/>
+                        {move || (mode.get() == 3).then(|| view! {
+                            <For each=move || vec![chart_attempt.get()] key=|attempt| *attempt
+                                 children=move |_| view! { <Wheel groups=chart_groups.get_value()/> }/>
+                        })}
                     </div>
                     <noscript inner_html="<style>.wheel-content { visibility: visible !important; } .chart-loading { display: none !important; }</style>"/>
                 </div>
@@ -6492,69 +7085,230 @@ fn CategoryBlock(
                     </dl>
                 })}
             </div>
-            <div class="wheel-table-scroll" role="region" tabindex="0"
-                 aria-label=format!("{} phrase data", cat.label())>
-                <table class="intent-table wheel-table" id=table_id>
-                    <caption>{move || if expanded.get() || hidden == 0 {
-                        format!("All {total} phrases. Select phrases for a content brief.")
-                    } else {
-                        format!("Showing {} of {total} phrases. Select phrases for a content brief.", total - hidden)
-                    }}</caption>
-                    <thead><tr>
-                        <th scope="col">"Select"</th>
-                        <th scope="col">"Group"</th>
-                        <th scope="col">"Keyword phrase"</th>
-                        {has_volume.then(|| view! { <th scope="col" class="num">"Google / month"</th> })}
-                        {has_bing.then(|| view! { <th scope="col" class="num">"Bing / month"</th> })}
-                        {has_cpc.then(|| view! { <th scope="col" class="num">"CPC (USD)"</th> })}
-                        {has_competition.then(|| view! { <th scope="col" class="num">"Paid competition (0–100)"</th> })}
-                    </tr></thead>
-                    <tbody>
-                        {gs.into_iter().flat_map(|(_, items)| items.into_iter().enumerate()).map(|(i, s)| {
-                            let href = format!("https://www.google.com/search?q={}", urlencode(&s.text));
-                            let beyond_preview = i >= PREVIEW_PER_MODIFIER;
-                            let label = format!("Select {} for a content brief", s.text);
-                            view! {
-                                <tr class:hidden-item=move || beyond_preview && !expanded.get()>
-                                    <td class="select-cell">
-                                        <input type="checkbox" class="pick" value=s.text.clone() aria-label=label/>
-                                    </td>
-                                    <td class="group-cell">{s.modifier}</td>
-                                    <td class="phrase-cell"><a href=href target="_blank" rel="noreferrer">{s.text}</a></td>
-                                    {has_volume.then(|| view! { <td class="num">{s.search_volume.map(format_volume).unwrap_or_else(|| "–".into())}</td> })}
-                                    {has_bing.then(|| view! { <td class="num">{s.bing_volume.map(format_volume).unwrap_or_else(|| "–".into())}</td> })}
-                                    {has_cpc.then(|| view! { <td class="num cpc-cell">{s.cpc.map(|v| format!("${v:.2}")).unwrap_or_else(|| "–".into())}</td> })}
-                                    {has_competition.then(|| view! { <td class="num">{s.competition.map(|v| v.to_string()).unwrap_or_else(|| "–".into())}</td> })}
-                                </tr>
-                            }
-                        }).collect_view()}
-                    </tbody>
-                </table>
             </div>
-            </div>
-            {(hidden > 0).then(|| view! {
-                <button class="expand" aria-controls=table_controls aria-expanded=move || expanded.get().to_string()
-                        on:click=move |_| expanded.update(|e| *e = !*e)>
-                    {move || if expanded.get() {
-                        "Show less".to_string()
-                    } else {
-                        format!("Show all {total}")
-                    }}
+            // The phrases of this category as a table to tick from, in a card
+            // of its own that folds away. Sort by any column, filter by text or
+            // by kind of question; picking a kind in the views above filters it.
+            <section class="pt-card">
+                <button type="button" class="pt-head" aria-expanded=move || table_open.get().to_string() aria-controls=table_controls
+                    on:click=move |_| table_open.update(|o| *o = !*o)>
+                    <svg class="pt-chev" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                    <b>{format!("{} phrases", cat.label())}</b>
+                    <span class="pt-sub">{move || {
+                        let shown = visible.with(|v| v.iter().filter(|x| **x).count());
+                        if shown == total { format!("{total} · tick to brief") } else { format!("{shown} of {total} · tick to brief") }
+                    }}</span>
                 </button>
-            })}
+                <div class="pt-body" hidden=move || !table_open.get()>
+                    <div class="pt-tools">
+                        <input type="search" class="pt-filter" placeholder="Filter phrases" aria-label="Filter phrases"
+                            prop:value=move || query.get() on:input=move |e| query.set(event_target_value(&e))/>
+                        <select class="pt-kind" aria-label="Kind of question" prop:value=move || pick.get().unwrap_or_default()
+                            on:change=move |e| { let v = event_target_value(&e); pick.set((!v.is_empty()).then_some(v)); }>
+                            <option value="">"Every kind"</option>
+                            {kinds.into_iter().map(|(m, n)| view! { <option value=m.clone()>{format!("{m} · {n}")}</option> }).collect_view()}
+                        </select>
+                        {move || pick.get().map(|m| view! {
+                            <button type="button" class="pt-chip" on:click=move |_| pick.set(None) title="Show every kind">{m}" ×"</button>
+                        })}
+                    </div>
+                    <div class="wheel-table-scroll" role="region" tabindex="0" aria-label=format!("{} phrase data", cat.label())>
+                        <table class="intent-table wheel-table pt-table" id=table_id>
+                            <thead><tr>
+                                <th scope="col">"Select"</th>
+                                {cols.into_iter().map(|(key, label, num)| view! {
+                                    <th scope="col" class:num=num aria-sort=move || match sort.get() { (k, true) if k == key => "descending", (k, false) if k == key => "ascending", _ => "none" }>
+                                        <button type="button" class="pt-sort" on:click=move |_| sort.update(|(k, d)| if *k == key { *d = !*d } else { *k = key; *d = key != 1 && key != 0 })>
+                                            {label}
+                                            <span class="pt-arrow">{move || match sort.get() { (k, true) if k == key => "↓", (k, false) if k == key => "↑", _ => "" }}</span>
+                                        </button>
+                                    </th>
+                                }).collect_view()}
+                            </tr></thead>
+                            <tbody>
+                                <For each=move || order.get() key=|i| *i children=move |i| {
+                                    let s = rows.with_value(|r| r[i].clone());
+                                    let href = format!("https://www.google.com/search?q={}", urlencode(&s.text));
+                                    let label = format!("Select {} for a content brief", s.text);
+                                    view! {
+                                        <tr hidden=move || !visible.with(|v| v.get(i).copied().unwrap_or(false))>
+                                            <td class="select-cell"><input type="checkbox" class="pick" value=s.text.clone() aria-label=label/></td>
+                                            <td class="group-cell">{s.modifier.clone()}</td>
+                                            <td class="phrase-cell"><a href=href target="_blank" rel="noreferrer">{s.text.clone()}</a></td>
+                                            {has_volume.then(|| view! { <td class="num">{s.search_volume.map(format_volume).unwrap_or_else(|| "–".into())}</td> })}
+                                            {has_bing.then(|| view! { <td class="num">{s.bing_volume.map(format_volume).unwrap_or_else(|| "–".into())}</td> })}
+                                            {has_cpc.then(|| view! { <td class="num cpc-cell">{s.cpc.map(|v| format!("${v:.2}")).unwrap_or_else(|| "–".into())}</td> })}
+                                            {has_competition.then(|| view! { <td class="num">{s.competition.map(|v| v.to_string()).unwrap_or_else(|| "–".into())}</td> })}
+                                        </tr>
+                                    }
+                                }/>
+                            </tbody>
+                        </table>
+                    </div>
+                    {move || {
+                        let matching = matching_n.get();
+                        (matching > TABLE_PREVIEW).then(|| view! {
+                            <button class="expand" aria-controls=table_controls2.get_value() aria-expanded=move || expanded.get().to_string()
+                                    on:click=move |_| expanded.update(|e| *e = !*e)>
+                                {move || if expanded.get() { "Show less".to_string() } else { format!("Show all {}", matching_n.get()) }}
+                            </button>
+                        })
+                    }}
+                </div>
+            </section>
         </section>
     }
 }
 
-/// Phrases shown per modifier before the category has to be expanded.
-const PREVIEW_PER_MODIFIER: usize = 6;
+/// Rows the phrase table shows before "Show all"
+const TABLE_PREVIEW: usize = 25;
 
+/// Days since a YouTube age label in the market's language, "2 miesiące
+/// temu" or "9 months ago". Rough by design: a month is 30 days.
+fn age_days(age: &str) -> Option<i64> {
+    let a = age.to_lowercase();
+    let n: i64 = a.split(|c: char| !c.is_ascii_digit()).find(|t| !t.is_empty()).and_then(|t| t.parse().ok()).unwrap_or(1);
+    let units: [(&[&str], i64); 5] = [
+        (&["second", "minute", "hour", "sekund", "minut", "godzin", "stunde", "heure", "hora"], 0),
+        (&["year", "rok", "lat", "jahr", "año", " an", " ans"], 365),
+        (&["month", "miesi", "monat", "mois", "mes"], 30),
+        (&["week", "tygod", "woche", "semaine", "semana"], 7),
+        (&["day", "dni", "dzień", "tag", "jour", "día", "dia"], 1),
+    ];
+    units.iter().find(|(w, _)| w.iter().any(|w| a.contains(w))).map(|(_, d)| n * d)
+}
+
+/// "2 tygodnie temu" as "2 tygodnie": the column already says how long ago.
+fn short_age(age: &str) -> String {
+    let a = age.trim();
+    for tail in [" temu", " ago", " atrás", " il y a"] {
+        if let Some(x) = a.strip_suffix(tail) {
+            return x.to_string();
+        }
+    }
+    a.strip_prefix("vor ").or_else(|| a.strip_prefix("hace ")).or_else(|| a.strip_prefix("il y a ")).unwrap_or(a).to_string()
+}
+
+/// The YouTube video id in a watch URL, for its thumbnail.
+fn video_id(url: &str) -> Option<String> {
+    url.split(['?', '&']).find_map(|p| p.strip_prefix("v=")).map(|v| v.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect())
+}
+
+/// The top videos of a phrase: who holds it, how old they are, and where a
+/// new video would land. A summary, views against age, and the ranked list.
+#[component]
+fn VideoBoard(videos: Vec<crate::domain::YoutubeVideo>) -> impl IntoView {
+    let n = videos.len();
+    let total: i64 = videos.iter().map(|v| v.views).sum();
+    let ages: Vec<Option<i64>> = videos.iter().map(|v| age_days(&v.age)).collect();
+    let max = videos.iter().map(|v| v.views).max().unwrap_or(1).max(1);
+    let young = ages.iter().filter(|a| a.is_some_and(|d| d < 365)).count();
+    let lead = videos.iter().max_by_key(|v| v.views).cloned();
+    let lead_share = lead.as_ref().map(|v| v.views * 100 / total.max(1)).unwrap_or(0);
+    let mut chans: Vec<&str> = videos.iter().map(|v| v.channel.as_str()).collect();
+    chans.sort();
+    chans.dedup();
+    let repeat: Vec<String> = chans.iter().filter(|c| videos.iter().filter(|v| v.channel == **c).count() > 1).map(|c| c.to_string()).collect();
+    // new: under three months; that is the box a fresh video competes in
+    let fresh: Vec<i64> = videos.iter().zip(&ages).filter(|(_, a)| a.is_some_and(|d| d <= 90)).map(|(v, _)| v.views).collect();
+    let mut sorted: Vec<i64> = videos.iter().map(|v| v.views).collect();
+    sorted.sort();
+    let median = sorted.get(n / 2).copied().unwrap_or(0);
+    let outliers: Vec<String> = videos.iter().filter(|v| v.views > median.max(1) * 5).map(|v| v.channel.clone()).collect();
+    let (read_lead, read) = if n == 0 {
+        (String::new(), String::new())
+    } else if fresh.len() * 2 >= n {
+        let (lo, hi) = (fresh.iter().min().copied().unwrap_or(0), fresh.iter().max().copied().unwrap_or(0));
+        ("Room for a new video.".to_string(), format!("{} of {n} are under 3 months old, with {}–{} views.{}",
+            fresh.len(), format_volume(lo), format_volume(hi),
+            if outliers.is_empty() { String::new() } else { format!(" The big numbers ({}) are outliers, not the bar.", outliers.join(", ")) }))
+    } else if !fresh.is_empty() {
+        ("Needs a clear angle.".to_string(), format!("Only {} of {n} are under 3 months old; older videos hold most places.", fresh.len()))
+    } else {
+        ("Held by older videos.".to_string(), "No video under 3 months old ranks for this phrase.".to_string())
+    };
+    let n_fresh = fresh.len();
+
+    // views on a log scale against age, a year wide
+    let (w, h, l, b) = (980.0, 230.0, 48.0, 22.0);
+    // decades from the smallest video to the biggest, not from 1
+    let min = videos.iter().map(|v| v.views).min().unwrap_or(1).max(1);
+    let top_v = (max as f64).log10().ceil().max(1.0);
+    let low_v = ((min as f64).log10().floor()).min(top_v - 1.0).max(0.0);
+    let x = move |d: i64| l + (d.clamp(0, 400) as f64 / 400.0) * (w - l - 10.0);
+    let y = move |v: i64| (h - b) - (((v.max(1) as f64).log10() - low_v) / (top_v - low_v)) * (h - b - 24.0);
+    let ticks: Vec<i64> = (low_v as u32..=top_v as u32).map(|e| 10i64.pow(e)).collect();
+    let fresh_lo = fresh.iter().min().copied().unwrap_or(1000);
+    let fresh_hi = fresh.iter().max().copied().unwrap_or(10_000);
+
+    view! {
+        <div class="vb">
+            <div class="vb-sum">
+                <div><b>{format_volume(total)}</b><span>{format!("views in the top {n}")}</span></div>
+                <div><b>{format!("{young} of {n}")}</b><span>"under a year old"</span></div>
+                {lead.clone().map(|v| view! { <div><b>{v.channel}</b><span>{format!("{lead_share}% of the views, one video")}</span></div> })}
+                <div><b>{format!("{} channels", chans.len())}</b><span>{if repeat.is_empty() { "each with one video".to_string() } else { format!("twice: {}", repeat.join(", ")) }}</span></div>
+            </div>
+            <div class="vb-grid">
+                <ol class="vb-list">
+                    {videos.iter().zip(&ages).enumerate().map(|(i, (v, a))| {
+                        let hot = a.is_some_and(|d| d <= 90);
+                        let thumb = video_id(&v.url).map(|id| format!("background-image:url(https://i.ytimg.com/vi/{id}/mqdefault.jpg)")).unwrap_or_default();
+                        view! {
+                            <li>
+                                <span class="vb-n">{i + 1}</span>
+                                <a class="vb-th" href=v.url.clone() target="_blank" rel="noreferrer" style=thumb aria-label=v.title.clone()></a>
+                                <div class="vb-t">
+                                    <a href=v.url.clone() target="_blank" rel="noreferrer" title=v.title.clone()>{v.title.clone()}</a>
+                                    <span>{v.channel.clone()}</span>
+                                </div>
+                                <span class="vb-v"><i style=format!("width:{:.1}%", (v.views as f64 / max as f64 * 100.0).max(2.0))></i><b>{format_volume(v.views)}</b></span>
+                                <span class="vb-a" data-hot=hot.then_some("") title=v.age.clone()>{short_age(&v.age)}</span>
+                            </li>
+                        }
+                    }).collect_view()}
+                </ol>
+                <div class="vb-plot">
+                    <div class="vb-plot__hd">
+                        <div class="vb-read">
+                            <span class="bf-k">"Views against age"</span>
+                            <p><em>{read_lead}</em>" "{read}</p>
+                        </div>
+                        <div class="vb-key"><span><i data-hot=""></i>{format!("under 3 months · {n_fresh}")}</span><span><i></i>{format!("older · {}", n - n_fresh)}</span><span class="bf-k">"views on a log scale"</span></div>
+                    </div>
+                    <svg viewBox=format!("0 0 {w} {h}") aria-hidden="true">
+                        {ticks.iter().map(|t| view! {
+                            <line x1=l x2=w - 10.0 y1=y(*t) y2=y(*t) stroke="#eeeeec"/>
+                            <text x=l - 6.0 y=y(*t) + 4.0 text-anchor="end">{format_volume(*t)}</text>
+                        }).collect_view()}
+                        {[(0, "today"), (90, "3 mo"), (180, "6 mo"), (270, "9 mo"), (365, "1 year")].into_iter().map(|(d, t)| view! {
+                            <text x=x(d) y=h - 6.0 text-anchor="middle">{t}</text>
+                        }).collect_view()}
+                        {(!fresh.is_empty()).then(|| view! {
+                            <rect x=x(0) - 6.0 y=y(fresh_hi) - 10.0 width=x(90) - x(0) + 12.0 height=y(fresh_lo) - y(fresh_hi) + 20.0 rx="7" fill="var(--accent-soft)"/>
+                            <text x=x(0) y=y(fresh_hi) - 15.0 class="vb-zone">"where a new video lands"</text>
+                        })}
+                        {videos.iter().zip(&ages).filter_map(|(v, a)| a.map(|d| (v, d))).map(|(v, d)| {
+                            let hot = d <= 90;
+                            let big = v.views > median.max(1) * 5;
+                            view! {
+                                <circle cx=x(d) cy=y(v.views) r="5.5" fill=if hot { "var(--accent)" } else { "var(--ink)" } opacity="0.9"><title>{format!("{} · {} · {}", v.title, format_volume(v.views), v.age)}</title></circle>
+                                {big.then(|| view! { <text x=x(d) - 9.0 y=y(v.views) + 4.0 text-anchor="end" class="vb-lab">{v.channel.clone()}</text> })}
+                            }
+                        }).collect_view()}
+                    </svg>
+                </div>
+            </div>
+        </div>
+    }
+}
+
+#[cfg(any(feature = "ssr", test))]
 /// Whether YouTube's relative date ("9 months ago", "2 lata temu", "vor 3
 /// Jahren") is under a year. Only the unit word matters: "11 months" is
 /// under, "1 year" is not. A year word anywhere means old; otherwise a
 /// known sub-year unit means young; unknown wording counts as old, which
 /// errs toward "settled topic" rather than "contested".
-#[cfg(any(feature = "ssr", test))]
 fn is_within_a_year(age: &str) -> bool {
     let a = age.to_lowercase();
     // "an" alone would match "an hour ago", so the French year is matched

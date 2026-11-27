@@ -42,7 +42,7 @@ pub async fn write_draft(
         return Err(err(msg));
     };
 
-    sqlx::query("update drafts set status = 'running', model = $2 where id = $1")
+    sqlx::query("update drafts set status = 'running', model = $2, started_at = now() where id = $1")
         .bind(job.draft_id)
         .bind(writer.model())
         .execute(pool)

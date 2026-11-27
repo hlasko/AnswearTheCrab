@@ -4,3 +4,5 @@ target
 # graft's local graph cache — regenerable, not committed (run `graft build`).
 /graft/
 /scripts/node_modules/
+
+.DS_Store

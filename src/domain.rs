@@ -690,6 +690,62 @@ pub struct SourceOverlap {
     pub only: Vec<(String, Vec<Suggestion>)>,
 }
 
+/// Autocomplete noise: a phrase with no measured searches that is either
+/// not about the keyword at all ("które", "jakim") or only adds a letter,
+/// a fragment of up to three letters or a code to it ("kawa h2", "q kawa",
+/// "kawa er5", "kawa obi", "xtb kawa").
+/// Engines produce these by completing single letters; they are not topics.
+pub fn is_noise(seed: &str, s: &Suggestion) -> bool {
+    if s.search_volume.unwrap_or(0) > 0 {
+        return false;
+    }
+    // stems, so an inflected seed still counts: "kawa" matches "kawę", "kawy"
+    let stems: Vec<String> = seed
+        .to_lowercase()
+        .split_whitespace()
+        .map(|w| { let n = w.chars().count(); w.chars().take(if n > 3 { n - 1 } else { n }).collect() })
+        .collect();
+    let words: Vec<String> = s.text.to_lowercase().split_whitespace().map(String::from).collect();
+    let is_seed = |w: &str| stems.iter().any(|k| w.starts_with(k.as_str()));
+    if !words.iter().any(|w| is_seed(w)) {
+        return true;
+    }
+    let rest: Vec<&String> = words.iter().filter(|w| !is_seed(w)).collect();
+    !rest.is_empty() && rest.iter().all(|w| w.chars().count() <= 3 || w.chars().any(|c| c.is_ascii_digit()))
+}
+
+/// What the comparison across engines says, worked out from its lists.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct OverlapInsight {
+    /// Real phrases (noise removed) in all the lists together
+    pub phrases: usize,
+    /// Of those, offered by every engine
+    pub shared: usize,
+    /// Measured monthly searches: all phrases, and the shared ones
+    pub demand: i64,
+    pub shared_demand: i64,
+    /// Per engine: real phrases only it offers, and the noise dropped from them
+    pub only: Vec<(String, usize, usize)>,
+    pub noise: usize,
+}
+
+impl SourceOverlap {
+    pub fn insight(&self) -> OverlapInsight {
+        let real = |v: &[Suggestion]| v.iter().filter(|s| !is_noise(&self.keyword, s)).count();
+        let vol = |v: &[Suggestion]| v.iter().filter_map(|s| s.search_volume).sum::<i64>();
+        let shared = real(&self.shared);
+        let only: Vec<(String, usize, usize)> = self.only.iter().map(|(k, v)| (k.clone(), real(v), v.len() - real(v))).collect();
+        OverlapInsight {
+            phrases: shared + only.iter().map(|o| o.1).sum::<usize>(),
+            shared,
+            demand: vol(&self.shared) + self.only.iter().map(|(_, v)| vol(v)).sum::<i64>(),
+            shared_demand: vol(&self.shared),
+            noise: self.shared.len() - shared + only.iter().map(|o| o.2).sum::<usize>(),
+            only,
+        }
+    }
+}
+
 /// Difference between two runs of the same keyword and source.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SearchDiff {
@@ -1590,6 +1646,9 @@ pub struct PageCheck {
     pub ranks: Vec<PhraseRank>,
     pub cited: Option<bool>,
     pub checked_at: String,
+    /// The calendar day, "Oct 27", for a time axis
+    #[serde(default)]
+    pub day: String,
 }
 
 /// A published page, and how it has fared since.
@@ -1853,6 +1912,9 @@ pub struct Draft {
     /// What was asked for, when this draft is a revision of an earlier one.
     #[serde(default)]
     pub instruction: Option<String>,
+    /// Seconds since the writer picked it up, while it is being written
+    #[serde(default)]
+    pub elapsed: Option<i64>,
 }
 
 /// Renders a brief as markdown, suitable for pasting into an LLM or a doc.
@@ -2413,6 +2475,7 @@ mod tracked_page_tests {
                     ranks: vec![],
                     cited: None,
                     checked_at: String::new(),
+                    day: String::new(),
                 })
                 .collect(),
         };
@@ -2594,5 +2657,27 @@ mod outline_tests {
         let o = with_questions(&refs).outline();
         assert_eq!(o.sections.len(), 5);
         assert_eq!(o.faq.len(), 3);
+    }
+}
+
+#[cfg(test)]
+mod noise_tests {
+    use super::{is_noise, Suggestion};
+
+    fn s(t: &str, v: Option<i64>) -> Suggestion {
+        let mut x = Suggestion::new(t, "related", "");
+        x.search_volume = v;
+        x
+    }
+
+    #[test]
+    fn letter_completions_are_noise_and_topics_are_not() {
+        for n in ["kawa h2", "kawa er5", "q kawa", "kawa x", "które", "jakim", "co ken", "kawa q30", "kawa obi", "xtb kawa", "kawa gif"] {
+            assert!(is_noise("kawa", &s(n, None)), "{n} should be noise");
+        }
+        for t in ["kawa z diabłem", "kawa bezkofeinowa", "jak parzyć kawę", "jaka kawa", "kawa film", "kawasaki"] {
+            assert!(!is_noise("kawa", &s(t, None)), "{t} should stay");
+        }
+        assert!(!is_noise("kawa", &s("kawa h2", Some(90))), "measured searches are never noise");
     }
 }

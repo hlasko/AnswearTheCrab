@@ -90,6 +90,7 @@ pub async fn check_page(
         ranks,
         cited,
         checked_at: "just now".into(),
+        day: chrono::Utc::now().format("%b %-d").to_string(),
     })
 }
 

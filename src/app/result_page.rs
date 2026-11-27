@@ -78,6 +78,22 @@ pub(super) fn verdicts(items: &[Suggestion]) -> [Verdict; 4] {
     [demand, trend, competition, ask]
 }
 
+/// The result's views, in tab order
+pub(super) const PANES: [&str; 5] = ["Overview", "Phrases", "Questions", "Topics", "Engines & YouTube"];
+
+/// The pane that holds a section anchor, for links that point into the page
+#[cfg_attr(not(feature = "hydrate"), allow(dead_code))]
+pub(super) fn pane_of_anchor(a: &str) -> Option<usize> {
+    match a {
+        "start" | "overview" | "changes" => Some(0),
+        "intent" | "phrases" => Some(1),
+        "questions" | "wheels" => Some(2),
+        "topics" => Some(3),
+        "engines" | "youtube" | "ai-answers" | "engine" => Some(4),
+        _ => None,
+    }
+}
+
 #[component]
 pub(super) fn ResultView(result: SearchResult) -> impl IntoView {
     let s = result.search.clone();
@@ -86,6 +102,17 @@ pub(super) fn ResultView(result: SearchResult) -> impl IntoView {
     let market = format!("{}-{}", s.language, s.country);
     let total = result.suggestions.len();
     let reading = RwSignal::new(false);
+    // Which view of the result is open: overview, phrases, questions, topics,
+    // or the other engines. Panes stay mounted and only hide, so ticked
+    // phrases survive a switch; a link like #topics opens its pane.
+    let pane = RwSignal::new(0usize);
+    #[cfg(feature = "hydrate")]
+    Effect::new(move |_| {
+        let hash = web_sys::window().and_then(|w| w.location().hash().ok()).unwrap_or_default();
+        if let Some(i) = pane_of_anchor(hash.trim_start_matches('#')) {
+            pane.set(i);
+        }
+    });
     // The answer engine loads only once its section is opened: it is paid,
     // slow, and empty for many topics
     let engine = RwSignal::new(false);
@@ -130,7 +157,6 @@ pub(super) fn ResultView(result: SearchResult) -> impl IntoView {
         });
     });
 
-    let id = s.id.clone();
     name_page(s.keyword.clone());
     view! {
         <div class="rv">
@@ -171,34 +197,89 @@ pub(super) fn ResultView(result: SearchResult) -> impl IntoView {
             })}
 
             <LightPanel id=s.id.clone() running/>
-            <ChangesSince id=s.id.clone()/>
 
+            {(total > 0).then(|| {
+                // the Questions view counts the questions, not every grouped phrase
+                let questions = group(&result.suggestions)
+                    .iter()
+                    .find(|(cat, _)| cat.label() == "Questions")
+                    .map(|(_, gs)| gs.iter().map(|(_, v)| v.len()).sum::<usize>());
+                let counts = [None, Some(total), questions, None, None];
+                view! {
+                <div class="rv-tabs-row">
+                    <div class="rv-tabs" role="tablist" aria-label="Views of this result">
+                        {PANES.iter().enumerate().map(|(i, name)| view! {
+                            <button type="button" role="tab" class="rv-tab" aria-selected=move || (pane.try_get().unwrap_or_default() == i).to_string()
+                                data-on=move || (pane.try_get().unwrap_or_default() == i).then_some("") on:click=move |_| pane.set(i)>
+                                {*name}{counts[i].map(|n| view! { <em>{n}</em> })}
+                            </button>
+                        }).collect_view()}
+                    </div>
+                    {(total > 50).then(|| view! {
+                        <div class="filter-bar rv-filter">
+                            <input type="search" placeholder="Filter every view" aria-label="Filter suggestions"
+                                on:input=move |ev| filter.set(event_target_value(&ev)) prop:value=move || filter.get()/>
+                            <span class="filter-count">
+                                {move || {
+                                    let n = filtered.get().len();
+                                    if n == total { format!("{total} phrases") } else { format!("{n} of {total}") }
+                                }}
+                            </span>
+                        </div>
+                    })}
+                </div>
+            }})}
+
+            <div class="rv-pane rv-overview" role="tabpanel" hidden=move || pane.try_get().unwrap_or_default() != 0>
+            <div class="rv-ov__side">
+            <ChangesSince id=s.id.clone()/>
             {(total > 0).then(|| view! {
-                <section class="bf-card rv-read">
+                <section class="bf-card rv-read" data-open=move || reading.get().then_some("")>
                     <div class="rv-read__h">
                         <span class="bf-k">"AI reading"</span>
-                        <button type="button" class="bf-btn" on:click=move |_| reading.set(true)>"Full reading ›"</button>
+                        <button type="button" class="rv-read__more" aria-expanded=move || reading.get().to_string()
+                            on:click=move |_| reading.update(|r| *r = !*r)>
+                            {move || if reading.get() { "Less" } else { "Full reading" }}
+                            <svg class="rv-read__chev" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                        </button>
                     </div>
-                    <div class="rv-read__b"><Summarise kind="priorities" search_id=s.id.clone()/></div>
+                    // closed: the short reading; open: every section's reading, in the card
+                    {
+                        let id1 = s.id.clone();
+                        let id2 = s.id.clone();
+                        move || if reading.get() {
+                            let id = id2.clone();
+                            view! {
+                                <div class="rv-readings rv-read__all" on:click=move |_ev: leptos::ev::MouseEvent| {
+                                    // a link to another part of the result opens its tab
+                                    #[cfg(feature = "hydrate")]
+                                    {
+                                        use wasm_bindgen::JsCast;
+                                        if let Some(a) = _ev.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()).and_then(|e| e.closest("a").ok().flatten()) {
+                                            if let Some(i) = a.get_attribute("href").and_then(|h| h.strip_prefix('#').and_then(pane_of_anchor)) {
+                                                pane.set(i);
+                                            }
+                                        }
+                                    }
+                                }>
+                                    <section class="rv-sec"><h3>"Where to start"</h3><Summarise kind="priorities" search_id=id.clone()/></section>
+                                    <section class="rv-sec"><h3>"Phrases: intent, competition, trend"</h3><Summarise kind="phrases" search_id=id.clone()/></section>
+                                    <section class="rv-sec"><h3>"On YouTube"</h3><Summarise kind="youtube" search_id=id.clone()/></section>
+                                    <section class="rv-sec"><h3>"Answer engine"</h3><Summarise kind="answers" search_id=id.clone()/></section>
+                                </div>
+                            }.into_any()
+                        } else {
+                            view! { <div class="rv-read__b"><Summarise kind="priorities" search_id=id1.clone()/></div> }.into_any()
+                        }
+                    }
                 </section>
             })}
 
             {(s.source != "bing").then(|| view! {
                 <BingStrip items=result.suggestions.clone() country=s.country.clone()/>
             })}
-
-            {(total > 50).then(|| view! {
-                <div class="filter-bar">
-                    <input type="search" placeholder="Filter everything below" aria-label="Filter suggestions"
-                        on:input=move |ev| filter.set(event_target_value(&ev)) prop:value=move || filter.get()/>
-                    <span class="filter-count">
-                        {move || {
-                            let n = filtered.get().len();
-                            if n == total { format!("{total} suggestions") } else { format!("{n} of {total} suggestions") }
-                        }}
-                    </span>
-                </div>
-            })}
+            </div>
+            <div class="rv-ov__main">
 
             // On big results the ranked topics come first: that is where a
             // reader chooses what to write.
@@ -213,6 +294,10 @@ pub(super) fn ResultView(result: SearchResult) -> impl IntoView {
                     })
                 }
             }
+            </div>
+            </div>
+
+            <div class="rv-pane" role="tabpanel" hidden=move || pane.try_get().unwrap_or_default() != 1>
 
             // The phrases, as one table to tick from
             {
@@ -228,10 +313,13 @@ pub(super) fn ResultView(result: SearchResult) -> impl IntoView {
                     })
                 }
             }
+            </div>
             {(total > 0).then(|| view! {
-                <div class="rv-pick"><BriefBar id=s.id.clone() market=market.clone()/>
+                <div class="rv-pick" hidden=move || !matches!(pane.try_get().unwrap_or_default(), 1 | 2 | 3 | 4)><BriefBar id=s.id.clone() market=market.clone()/>
                     <span class="bf-k">"Tick phrases in the table" {wheels.then_some(" or the wheels")} " to brief them."</span></div>
             })}
+
+            <div class="rv-pane" role="tabpanel" id="questions" hidden=move || pane.try_get().unwrap_or_default() != 2>
 
             {
             let keyword = s.keyword.clone();
@@ -255,7 +343,7 @@ pub(super) fn ResultView(result: SearchResult) -> impl IntoView {
                     .iter()
                     .map(|(cat, gs)| (cat.label().to_string(), gs.iter().map(|(_, v)| v.len()).sum()))
                     .collect();
-                let navigation = SidebarResults { keyword: keyword.clone(), tabs, active: active_tab };
+                let navigation = SidebarResults { keyword: keyword.clone(), tabs, active: active_tab, pane };
                 let sidebar = expect_context::<RwSignal<Option<SidebarResults>>>();
                 let registered = RwSignal::new(false);
                 let sidebar_navigation = navigation.clone();
@@ -277,13 +365,24 @@ pub(super) fn ResultView(result: SearchResult) -> impl IntoView {
             }
             }
 
+            </div>
+
+            <div class="rv-pane" role="tabpanel" hidden=move || pane.try_get().unwrap_or_default() != 3>
             {
                 let seed = s.keyword.clone();
+                let sid = s.id.clone();
                 move || {
                     let list = filtered.get();
-                    (list.len() > 10).then(|| view! { <Clusters seed=seed.clone() items=list/> })
+                    if list.len() > 10 {
+                        view! { <Clusters id=sid.clone() seed=seed.clone() items=list/> }.into_any()
+                    } else {
+                        view! { <p class="bf-card bf-empty gp-empty">"Too few phrases to group into topics."</p> }.into_any()
+                    }
                 }
             }
+            </div>
+
+            <div class="rv-pane rv-else" role="tabpanel" hidden=move || pane.try_get().unwrap_or_default() != 4>
             <SourceOverlapView id=s.id.clone()/>
             {
                 let seed = s.keyword.clone();
@@ -299,7 +398,7 @@ pub(super) fn ResultView(result: SearchResult) -> impl IntoView {
             }
             // Paid and slow, and empty for many topics: closed until wanted
             // The first toggle can only be an opening: load it then and keep it
-            <details class="bf-card rv-more" on:toggle=move |_| engine.set(true)>
+            <details class="bf-card rv-more" id="engine" on:toggle=move |_| engine.set(true)>
                 <summary>
                     <span class="rv-more__t">"Ask the answer engine"</span>
                     <span class="bf-k">"Perplexity: which sites it cites for this topic's questions"</span>
@@ -309,30 +408,8 @@ pub(super) fn ResultView(result: SearchResult) -> impl IntoView {
                     move || engine.get().then(|| view! { <AnswerEngine id=id.clone()/> })
                 }
             </details>
+            </div>
 
-            {move || reading.get().then(|| {
-                let id = id.clone();
-                view! {
-                    <div class="bf-scrim" on:click=move |_| reading.set(false)></div>
-                    <aside class="bf-drawer" role="dialog" aria-modal="true" aria-label="AI reading">
-                        <div class="bf-drawer__h">
-                            <div class="bf-drawer__top"><span class="bf-k">"AI reading · from the figures on this page"</span>
-                                <button type="button" class="bf-x" aria-label="Close" on:click=move |_| reading.set(false)>"×"</button></div>
-                            <h2>"What the numbers say"</h2>
-                        </div>
-                        <div class="bf-drawer__b rv-readings">
-                            <h3>"Where to start"</h3>
-                            <Summarise kind="priorities" search_id=id.clone()/>
-                            <h3>"Phrases: intent, competition, trend"</h3>
-                            <Summarise kind="phrases" search_id=id.clone()/>
-                            <h3>"On YouTube"</h3>
-                            <Summarise kind="youtube" search_id=id.clone()/>
-                            <h3>"Answer engine"</h3>
-                            <Summarise kind="answers" search_id=id.clone()/>
-                        </div>
-                    </aside>
-                }
-            })}
         </div>
     }
 }

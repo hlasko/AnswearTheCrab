@@ -62,6 +62,11 @@ async fn main() -> anyhow::Result<()> {
         include_str!("../migrations/0025_question_volumes.sql"),
         include_str!("../migrations/0026_projects.sql"),
         include_str!("../migrations/0027_brief_progress.sql"),
+        include_str!("../migrations/0028_articles.sql"),
+        include_str!("../migrations/0029_people.sql"),
+        include_str!("../migrations/0030_connectors.sql"),
+        include_str!("../migrations/0031_comments.sql"),
+        include_str!("../migrations/0032_draft_started.sql"),
     ] {
         sqlx::raw_sql(sql).execute(&pool).await?;
     }
@@ -482,7 +487,16 @@ async fn main() -> anyhow::Result<()> {
         .layer(axum::middleware::from_fn(
             |req: axum::extract::Request, next: axum::middleware::Next| async move {
                 let pkg = req.uri().path().starts_with("/pkg/");
+                let css = req.uri().path().ends_with(".css");
                 let mut res = next.run(req).await;
+                // without a charset the browser reads the stylesheet as
+                // Latin-1 and "↓" in a content rule turns into "â†“"
+                if css {
+                    res.headers_mut().insert(
+                        axum::http::header::CONTENT_TYPE,
+                        axum::http::HeaderValue::from_static("text/css; charset=utf-8"),
+                    );
+                }
                 if pkg {
                     res.headers_mut().insert(
                         axum::http::header::CACHE_CONTROL,

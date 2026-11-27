@@ -286,3 +286,161 @@ mod tests {
         assert_eq!(c[0].stem, "kalku");
     }
 }
+
+/// One proposed section of the article a topic needs: the phrases that share
+/// a word beyond the topic's own, headed by the most searched of them.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Section {
+    pub title: String,
+    pub phrases: Vec<String>,
+    pub volume: i64,
+}
+
+const QUESTION_WORDS: &[&str] = &[
+    "jak", "czy", "ile", "co", "kiedy", "gdzie", "dlaczego", "jaki", "jaka", "jakie", "który", "która", "które", "po", "how",
+    "what", "why", "when", "where", "which", "who", "can", "does", "is", "are", "should", "do",
+];
+
+/// Whether a phrase is asked as a question, by its category or first word.
+pub fn is_question(p: &Suggestion) -> bool {
+    p.category == "questions"
+        || p.text
+            .split_whitespace()
+            .next()
+            .is_some_and(|w| QUESTION_WORDS.contains(&w.to_lowercase().as_str()) && w.len() > 2)
+}
+
+/// A first outline for the topic's article: sections and an FAQ.
+///
+/// Questions go to the FAQ. Every other phrase joins the section of its most
+/// shared word once the seed's and the topic's own words are set aside, the
+/// same rule the topics themselves are built on, one level down. Local and
+/// free; a writer's starting point, not an editor's.
+pub fn outline(seed: &str, c: &Cluster) -> (Vec<Section>, Vec<String>) {
+    // the seed's and the topic name's own words are in nearly every phrase
+    let mut skip: Vec<String> = stems(seed);
+    skip.push(c.stem.clone());
+    skip.extend(stems(&c.label));
+    let rest = |t: &str| -> Vec<String> { stems(t).into_iter().filter(|s| !skip.contains(s)).collect() };
+    let mut faq: Vec<(String, i64)> = Vec::new();
+    let mut plain: Vec<&Suggestion> = Vec::new();
+    for p in &c.phrases {
+        if is_question(p) {
+            faq.push((p.text.clone(), p.search_volume.unwrap_or(0)));
+        } else {
+            plain.push(p);
+        }
+    }
+    let mut freq: HashMap<String, usize> = HashMap::new();
+    for p in &plain {
+        let mut seen = rest(&p.text);
+        seen.dedup();
+        for s in seen {
+            *freq.entry(s).or_default() += 1;
+        }
+    }
+    let mut groups: BTreeMap<String, Vec<&Suggestion>> = BTreeMap::new();
+    for p in plain {
+        let key = rest(&p.text)
+            .into_iter()
+            .filter(|s| freq.get(s).copied().unwrap_or(0) > 1)
+            .max_by_key(|s| freq.get(s).copied().unwrap_or(0))
+            .unwrap_or_default();
+        groups.entry(key).or_default().push(p);
+    }
+    let sections: Vec<Section> = groups
+        .into_iter()
+        .map(|(_, mut ps)| {
+            ps.sort_by_key(|p| std::cmp::Reverse(p.search_volume.unwrap_or(0)));
+            Section {
+                title: ps.first().map(|p| p.text.clone()).unwrap_or_default(),
+                volume: ps.iter().map(|p| p.search_volume.unwrap_or(0)).sum(),
+                phrases: ps.iter().map(|p| p.text.clone()).collect(),
+            }
+        })
+        .collect();
+    // a lone phrase is a variant, not a section: fold those into one
+    let (mut sections, lone): (Vec<Section>, Vec<Section>) = sections.into_iter().partition(|s| s.phrases.len() > 1 || s.title == c.label);
+    sections.sort_by_key(|s| std::cmp::Reverse(s.volume));
+    if !lone.is_empty() {
+        sections.push(Section {
+            title: "Other variants".into(),
+            volume: lone.iter().map(|s| s.volume).sum(),
+            phrases: lone.into_iter().flat_map(|s| s.phrases).collect(),
+        });
+    }
+    // Six sections at most; the long tail folds into the last one.
+    if sections.len() > 6 {
+        let tail: Vec<Section> = sections.split_off(5);
+        sections.push(Section {
+            title: "Other variants".into(),
+            volume: tail.iter().map(|s| s.volume).sum(),
+            phrases: tail.into_iter().flat_map(|s| s.phrases).collect(),
+        });
+    }
+    faq.sort_by_key(|q| std::cmp::Reverse(q.1));
+    (sections, faq.into_iter().map(|q| q.0).collect())
+}
+
+/// What kind of page a topic calls for, from its words and its phrases.
+pub fn page_kind(c: &Cluster) -> &'static str {
+    const TOOL: &[&str] = &["kalkulator", "calculator", "symulator", "generator", "konwerter", "converter", "checker", "przelicznik", "tool", "narzędzie"];
+    const CMP: &[&str] = &["ranking", "najlepsz", "porówn", "vs", "best", "top", "compare", "comparison", "versus", "najtańsz", "cheapest", "opinie", "reviews"];
+    let words: Vec<String> = c.phrases.iter().take(20).flat_map(|p| p.text.to_lowercase().split_whitespace().map(String::from).collect::<Vec<_>>()).collect();
+    let label = c.label.to_lowercase();
+    if TOOL.iter().any(|t| label.contains(t)) {
+        return "Tool";
+    }
+    let n = c.phrases.len().max(1);
+    let cmp = c.phrases.iter().filter(|p| p.category == "comparisons" || CMP.iter().any(|w| p.text.to_lowercase().contains(w))).count();
+    if CMP.iter().any(|w| label.contains(w)) || cmp * 3 > n {
+        return "Comparison";
+    }
+    let q = c.phrases.iter().filter(|p| is_question(p)).count();
+    if q * 3 > n || words.iter().any(|w| w == "jak" || w == "how") {
+        return "Guide";
+    }
+    "Overview"
+}
+
+/// Phrases of a topic by kind: questions, comparisons, prepositions, other.
+pub fn mix(c: &Cluster) -> [usize; 4] {
+    let mut m = [0usize; 4];
+    for p in &c.phrases {
+        let i = if is_question(p) {
+            0
+        } else if p.category == "comparisons" {
+            1
+        } else if p.category == "prepositions" {
+            2
+        } else {
+            3
+        };
+        m[i] += 1;
+    }
+    m
+}
+
+/// Twelve months of the topic's searches, summed over its phrases, and the
+/// change over the year weighted by volume.
+pub fn trend(c: &Cluster) -> (Vec<i64>, Option<i32>) {
+    let mut months = vec![0i64; 12];
+    let mut any = false;
+    for p in &c.phrases {
+        if p.monthly.len() == 12 {
+            any = true;
+            for (m, v) in months.iter_mut().zip(&p.monthly) {
+                *m += v;
+            }
+        }
+    }
+    let (mut w, mut sum) = (0i64, 0f64);
+    for p in &c.phrases {
+        if let (Some(t), Some(v)) = (p.trend_yearly, p.search_volume) {
+            w += v;
+            sum += t as f64 * v as f64;
+        }
+    }
+    let yoy = (w > 0).then(|| (sum / w as f64).round() as i32);
+    (if any { months } else { Vec::new() }, yoy)
+}

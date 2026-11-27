@@ -258,8 +258,8 @@ async fn create_briefs(State(st): State<AppState>, parts: Parts, Json(b): Json<N
         let id = call(&st, parts.clone(), || {
             crate::app::create_briefs(
                 t.clone(),
-                b.market.clone(),
-                b.search_id.clone().unwrap_or_default(),
+                Some(b.market.clone()),
+                b.search_id.clone(),
                 Some("1".into()),
             )
         })
